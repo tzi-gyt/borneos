@@ -1,0 +1,1473 @@
+// BorneOS: the Studio. Running, debugger, drawing, mouse and keyboard.
+const C_BG = 0xFF0F1D24
+const C_SIDE = 0xFF0B161C
+const C_BAR = 0xFF13242C
+const C_EDGE = 0xFF22363F
+const C_TEXT = 0xFFD8DED9
+const C_DIM = 0xFF7F9196
+const C_KEY = 0xFFF2A33A
+const C_TYPE = 0xFF7FCBBB
+const C_CALL = 0xFF8FC1E3
+const C_NUM = 0xFFDDA6D3
+const C_STR = 0xFFEBA583
+const C_NOTE = 0xFF667C83
+const C_SEL = 0xFF27474F
+const C_LINE = 0xFF152830
+const C_ERR = 0xFFF0694A
+const C_WARN = 0xFFE9C46A
+const C_OK = 0xFF6CC38A
+
+const TOOL_H = 40
+const TABS_H = 28
+const SIDE_W = 176
+const VIEW_W = 416                         // canvas and variables
+const PANEL_H = 128
+const GUT = 50
+const ROW = 18
+const COLW = 8
+
+enum Ask { None, Find, Replace, Line, NewName, Rename }
+enum Panel { Problems, Console }
+var question: Ask = Ask.None
+var ask_text: [2]Text = zero               // field, and replacement
+var ask_field: 0..2 = 0
+var panel_: Panel = Panel.Problems
+var panel_top: 0..=1000 = 0
+var side_top: 0..FILES = 0
+var show_view: bool = false
+var to_program: bool = false               // keyboard given to the program
+var selecting: bool = false
+var full_screen: bool = false
+var back_win: Win = Win(open: false, x: 20, y: 36, w: 1240, h: 602)
+var toast: Text = zero                     // short message
+var toast_end: u64 = 0
+var tip: Text = zero                       // tooltip: what is proven under the mouse
+var tip_x: Px = 0
+var tip_y: Px = 0
+var tip_due: u64 = 0
+var rows_seen: 1..=60 = 20
+var cols_seen: 1..=200 = 80
+var last_press: u64 = 0
+
+fn note_(s: str) {
+    toast = zero
+    text_str(mut toast, s)
+    toast_end = clamp(ticks + 300)
+    refresh(App.Ide)
+}
+
+// ---------------------------------------------------------------- geometry: a single source for drawing and mouse
+struct Frame_ { code_x: Px, code_w: Px, code_y: Px, code_h: Px, panel_y: Px, view_x: Px }
+fn layout_of(w: Px, h: Px) -> Frame_ {
+    let vw = if show_view { VIEW_W } else { 0 }
+    let py = clamp(max(h - PANEL_H, 160), Px)
+    let cy = TOOL_H + TABS_H
+    return Frame_(code_x: SIDE_W, code_w: clamp(max(w - SIDE_W - vw, 200)), code_y: cy, code_h: clamp(max(py - cy, 40)), panel_y: py, view_x: clamp(w - vw))
+}
+fn ide_frame() -> Frame_ {
+    let w = wins[App.Ide.index]
+    return layout_of(w.w, clamp(w.h - TITLE))
+}
+fn show_cursor() {
+    let g = ide_frame()
+    rows_seen = clamp((g.code_h - 6) / ROW)
+    cols_seen = clamp((g.code_w - GUT - 14) / COLW)
+    let c = folios[sh].cur
+    let l = line_of(c)
+    if l < folios[sh].top { folios[sh].top = l }
+    if l >= folios[sh].top + rows_seen { folios[sh].top = clamp(l - rows_seen + 1) }
+    let col = c - line_from(l)
+    if col < folios[sh].left { folios[sh].left = clamp(col - 8) }
+    if col >= folios[sh].left + cols_seen { folios[sh].left = clamp(col - cols_seen + 8) }
+}
+fn ide_front() -> bool {
+    if let a = front() { return a == App.Ide.index }
+    return false
+}
+fn toggle_full() {
+    let a = App.Ide.index
+    damage(0, 0, W, H)
+    if full_screen { wins[a] = back_win } else {
+        back_win = wins[a]
+        wins[a] = Win(open: true, x: 0, y: BAR, w: W, h: H - BAR)
+    }
+    full_screen = not full_screen
+    show_cursor()
+}
+fn ide_open() {
+    var any = false
+    for t in 0..SHEETS { if folios[t].open { any = true } }
+    if not any {
+        let first_: [2]str = ["bricks.bn", "search.bn"]
+        for name in first_ { if let i = fs_find(name) {
+            if not any { ide_open_file(i) }
+            any = true
+        } }
+    }
+}
+
+// ---------------------------------------------------------------- execution
+var run_start: u64 = 0
+var frame_at: u64 = 0
+var run_mips: 0..=100000 = 0               // instructions per millisecond
+var mips_from: u64 = 0
+var mips_at: u64 = 0
+var pause_at: u64 = 0
+var shot: [VH][VW]u32 = zero               // last finished frame
+var shot_due: u64 = 0
+var pause_line: 0..=FSIZE + 1 = FSIZE + 1  // stopped line in the document shown
+var pause_bad: bool = false
+var has_drawn: bool = false                // this launch has already drawn
+
+fn vm_alive() -> bool { return vstate == Vs.Running or vstate == Vs.Waiting or vstate == Vs.Paused }
+fn ide_stop() {
+    if vm_alive() {
+        vstate = Vs.Done
+        note_("program stopped")
+        run_ended()
+    }
+    to_program = false
+}
+var run_file: 0..FILES = 0
+fn run_ended() {
+    if vstate == Vs.Done and kept.n > 0 {  // its keep variables, reloaded at the next launch
+        var m: u64 = 0
+        let name = files[run_file].name
+        keep_store(name[0..files[run_file].name_len], clamp(keep_pack(kept, vmem, mut io_buf)), mut m)
+    }
+    to_program = false
+    shot = vcanvas
+    check_due = ticks
+    refresh(App.Ide)
+}
+fn set_stops() {
+    for k in 0..=ROWS { vbreaks[k] = false }
+    var any = false
+    for m in main_mod..mod_n { for t in 0..SHEETS {
+        if folios[t].open and bytes_equal(files[folios[t].file].name[0..files[folios[t].file].name_len], mods[m].name.buf[0..mods[m].name.len]) {
+            let r = row_of(mods[m].at)
+            for l in 0..MARKED { if stops[t][l] and r + l <= ROWS {
+                vbreaks[r + l] = true
+                any = true
+            } }
+        }
+    } }
+    vbreaking = any or vstep > 0
+}
+fn ide_run(step_: bool) {
+    if vstate == Vs.Paused {
+        resume(if step_ { 1 } else { 0 })
+        return
+    }
+    if vm_alive() { return }
+    if not is_borne(sh) {
+        note_("this file is not a .bn program")
+        return
+    }
+    for t in 0..SHEETS { if folios[t].open and folios[t].changed { save_sheet(t) } }
+    ide_check()
+    pause_line = FSIZE + 1
+    if errors_n > 0 {
+        panel_ = Panel.Problems
+        panel_top = 0
+        note_("fix this first: this program is not proven")
+        return
+    }
+    if not check_ok {
+        note_("missing: fn main() {{ ... }}")
+        return
+    }
+    if plugged and not module_has_main(main_mod) {      // nothing to run: offer to attach it
+        plug_show(folios[sh].file)
+        return
+    }
+    link_natives()
+    if not vm_reset() {
+        note_("this program asks for too much memory")
+        return
+    }
+    run_file = folios[sh].file
+    let name = files[run_file].name
+    if kept.n > 0 { _ = keep_unpack(kept, mut vmem, io_buf[0..keep_fetch(name[0..files[run_file].name_len])]) }
+    jit_open()                             // machine code: written, closed to writing, then executed
+    jit_build()
+    jit_seal()
+    run_start = ticks
+    mips_at = ticks
+    mips_from = 0
+    run_mips = 0
+    vseed = clamp(ticks + 88172645463325252)
+    panel_ = Panel.Console
+    panel_top = 0
+    pause_bad = false
+    has_drawn = false
+    toast = zero
+    vstep = if step_ { 1 } else { 0 }
+    set_stops()
+    refresh(App.Ide)
+}
+fn resume(kind_: 0..=3) {
+    if vstate != Vs.Paused { return }
+    vstep = kind_
+    vstep_depth = vcn
+    set_stops()
+    pause_line = FSIZE + 1
+    run_start = clamp(run_start + max(ticks - pause_at, 0))
+    vstate = Vs.Running
+    refresh(App.Ide)
+}
+// Shows source place p: opens the imported file if needed.
+fn go_source(p: At) -> 0..=FSIZE + 1 {
+    let m = mod_of(p)
+    if m < main_mod { return FSIZE + 1 }
+    let i = fs_find(mods[m].name.buf[0..mods[m].name.len]) else return FSIZE + 1
+    let pos = doc_pos(p)
+    let due = check_due
+    if not folios[sh].open or folios[sh].file != i { ide_open_file(i) }
+    check_due = due
+    if folios[sh].file != i { return FSIZE + 1 }
+    folios[sh].cur = min(pos, folios[sh].len)
+    folios[sh].anchor = folios[sh].cur
+    show_cursor()
+    return line_of(folios[sh].cur)
+}
+fn view_damage() {
+    let w = wins[App.Ide.index]
+    if w.open and show_view { damage(w.x + w.w - VIEW_W, w.y + TITLE + TOOL_H, VIEW_W, 380) }
+}
+// One round: the program advances at most until the next clock tick (10 ms), then hands back.
+fn ide_poll() {
+    let a = App.Ide.index
+    if not wins[a].open { return }
+    let now = ticks
+    if toast_end > 0 and now >= toast_end {
+        toast_end = 0
+        refresh(App.Ide)
+    }
+    if check_due > 0 and now >= check_due and not vm_alive() {
+        ide_check()
+        known_fact = fact_text(folios[sh].cur)
+        refresh(App.Ide)
+    }
+    if tip_due > 0 and now >= tip_due {
+        tip_due = 0
+        hover_tip()
+    }
+    if not vm_alive() or vstate == Vs.Paused { return }
+    let w = wins[a]
+    let g = ide_frame()
+    vmillis = clamp((now - run_start) * 10)
+    vin.x = clamp(mouse_x - w.x - g.view_x - 8)
+    vin.y = clamp(mouse_y - w.y - TITLE - TOOL_H - 8)
+    vin.down = mouse_down and to_program
+    for k in 0..8 { vin.keys[k] = held[k] and to_program and ide_front() }
+    if vstate == Vs.Waiting {
+        if vsleep > 0 {
+            if vmillis < vsleep { return }
+            vsleep = 0
+        } else if now < frame_at + 2 { return }
+        vstate = Vs.Running
+    }
+    let out0 = vout_n
+    let tick = ticks
+    while vstate == Vs.Running and ticks == tick { vm_go(if jready { 100000 } else { 4000 }) }
+    if vdrawn and not has_drawn {
+        has_drawn = true
+        show_view = true
+        to_program = true
+        show_cursor()
+        refresh(App.Ide)
+    }
+    if vframe or vdrawn and now >= shot_due {
+        if vframe { frame_at = now }
+        vframe = false
+        shot = vcanvas
+        shot_due = clamp(now + 12)
+        view_damage()
+    }
+    if vout_n != out0 { panel_damage() }
+    if now >= mips_at + 50 {
+        run_mips = clamp(clamp(vcount - mips_from, 0..=1000000000000) / clamp((now - mips_at) * 10, 1..=1000000))
+        mips_from = vcount
+        mips_at = now
+        view_damage()
+    }
+    if vstate == Vs.Paused {
+        pause_at = ticks
+        show_view = true
+        to_program = false
+        pause_bad = false
+        shot = vcanvas
+        pause_line = go_source(vat)
+        refresh(App.Ide)
+    }
+    if vstate == Vs.Broken {
+        pause_bad = true
+        pause_line = go_source(vat)
+        run_ended()
+    } else if vstate == Vs.Done { run_ended() }
+}
+fn panel_damage() {
+    let w = wins[App.Ide.index]
+    let g = ide_frame()
+    damage(w.x, w.y + TITLE + g.panel_y, w.w, PANEL_H)
+}
+
+// ---------------------------------------------------------------- values of the variables, during a pause
+fn cell(a: Cells) -> u64 { return if a < CELLS { vmem[a] } else { 0 } }
+fn value_text(mut t: Text, id: Tid, a: Cells, deep: 0..=4) decreases deep {
+    let q = tys[id]
+    match q.k {
+        Ty.Bool => text_bool(mut t, cell(a) != 0)
+        Ty.Int => {
+            if q.lo < 0 { big_text(mut t, as_signed(cell(a))) } else { big_text(mut t, cell(a)) }
+        }
+        Ty.F64, Ty.F32 => text_f64(mut t, float_from_bits(cell(a)))
+        Ty.Str => {
+            text_str(mut t, "\"")
+            for i in 0..min(cell(clamp(a + 1)), 40) { text_push(mut t, clamp(cell(clamp(cell(a) + i)))) }
+            text_str(mut t, "\"")
+        }
+        Ty.Arr, Ty.Slice => {
+            let from: Cells = if q.k == Ty.Slice { clamp(cell(a)) } else { a }
+            let n: Cells = if q.k == Ty.Slice { clamp(cell(clamp(a + 1))) } else { q.n }
+            let size = tys[q.el].size
+            text_str(mut t, "[")
+            if deep > 0 { for i in 0..min(n, 12) {
+                if i > 0 { text_str(mut t, ", ") }
+                if t.len > 90 { break }
+                value_text(mut t, q.el, clamp(from + i * size), deep - 1)
+            } }
+            if deep == 0 or n > 12 { text_str(mut t, "…") }
+            text_str(mut t, "]")
+            if n > 12 { format(mut t, " ({n})") }
+        }
+        Ty.Opt => {
+            if cell(a) == 0 { text_str(mut t, "none") } else if deep > 0 { value_text(mut t, q.el, clamp(a + 1), deep - 1) } else { text_str(mut t, "…") }
+        }
+        Ty.Struct => {
+            let r = recs[rec_of(id)]
+            if deep == 0 {
+                text_str(mut t, "…")
+                return
+            }
+            for m in r.first..r.first + min(r.count, 8) {
+                if m >= 2000 or t.len > 90 { break }
+                if m > r.first { text_str(mut t, "  ") }
+                sym_text(mut t, membs[m].s)
+                text_str(mut t, " ")
+                value_text(mut t, membs[m].t, clamp(a + membs[m].off), deep - 1)
+            }
+        }
+        Ty.Enum => {
+            let r = recs[rec_of(id)]
+            let k = cell(a)
+            if k < r.count and r.first + k < 2000 { sym_text(mut t, membs[r.first + k].s) }
+        }
+        else => text_str(mut t, "?")
+    }
+}
+fn vars_draw(x: Px, y: Px, w: Px, bottom: Px) {
+    var row: Px = y
+    text(Font.Bold, x + 10, row, "Variables", C_TEXT)
+    // call stack
+    var t: Text = zero
+    let here = insts[min(vinst, INSTS - 1)]
+    sym_text(mut t, nds[funs[here.f].node].s)
+    for k in reversed 0..vcn {
+        if t.len > 60 or k == 0 { break }
+        text_str(mut t, " ← ")
+        sym_text(mut t, nds[funs[insts[min(vcalls[k][3], INSTS - 1)].f].node].s)
+    }
+    label(Font.Small, x + 90, row + 2, t, C_DIM)
+    row = clamp(row + 22)
+    for pass in 0..2 { for k in reversed 0..seen_n {
+        if row + 16 > bottom { return }
+        let v = seen[k]
+        var addr: Cells = v.off
+        if pass == 0 {
+            if v.inst != vinst or vpc < v.from or vpc >= v.to { continue }
+            addr = if v.how == How.Cell { clamp(vfp + v.off) } else if v.how == How.Ref { clamp(cell(clamp(vfp + v.off))) } else { v.off }
+        } else { break }
+        var u: Text = zero
+        value_text(mut u, v.t, addr, 2)
+        t = zero
+        sym_text(mut t, v.s)
+        label(Font.Mono, x + 10, row, t, C_CALL)
+        label(Font.Mono, clamp(x + 22 + t.len * COLW), row, u, C_TEXT)
+        row = clamp(row + 17)
+    } }
+    for g in 0..glob_n {                   // then the program's global variables
+        if row + 16 > bottom { return }
+        let v = globs[g]
+        if v.at < user_at or not v.changes { continue }
+        var u: Text = zero
+        value_text(mut u, v.t, v.off, 2)
+        t = zero
+        sym_text(mut t, v.s)
+        label(Font.Mono, x + 10, row, t, C_TYPE)
+        label(Font.Mono, clamp(x + 22 + t.len * COLW), row, u, C_DIM)
+        row = clamp(row + 17)
+    }
+}
+
+// ---------------------------------------------------------------- code colours
+struct Paint_ { quoted: bool, holes: 0..=20, note: bool, left: 0..=FSIZE, color: u32 }
+fn paint_at(mut q: Paint_, p: Pos, borne: bool) -> u32 {
+    if not borne { return C_TEXT }
+    let c = char_at(p)
+    if q.note { return C_NOTE }
+    if q.quoted and q.holes == 0 {
+        if c == '"' and char_at(p - 1) != '\\' { q.quoted = false }
+        if c == '{' and char_at(p + 1) != '{' and char_at(p - 1) != '{' {
+            q.holes = 1
+            q.left = 0
+            return C_KEY
+        }
+        return C_STR
+    }
+    if q.left > 0 {
+        q.left -= 1
+        return q.color
+    }
+    if q.quoted and c == '}' and q.holes > 0 {
+        q.holes -= 1
+        return C_KEY
+    }
+    if c == '/' and char_at(p + 1) == '/' {
+        q.note = true
+        return C_NOTE
+    }
+    if c == '"' and not (q.quoted and char_at(p - 1) == '\\') {
+        q.quoted = true
+        return C_STR
+    }
+    if c == '\'' {
+        q.color = C_STR
+        q.left = if char_at(p + 1) == '\\' { 3 } else { 2 }
+        return C_STR
+    }
+    if is_word(c) {
+        let e = word_end(p)
+        if e <= p { return C_TEXT }
+        q.left = clamp(e - p - 1)
+        q.color = C_TEXT
+        if digit(c) { q.color = C_NUM } else if is_keyword_(leaf[sh][p..e]) { q.color = C_KEY } else if 'A' <= c <= 'Z' or std_type(leaf[sh][p..e]) { q.color = C_TYPE } else if char_at(e) == '(' { q.color = C_CALL }
+        return q.color
+    }
+    return C_DIM + 0x00303030
+}
+fn is_keyword_(s: []u8) -> bool {
+    for k in 0..32 { if bytes_equal(KEYWORDS[k], s) { return true } }
+    return bytes_equal(s, "decreases") or bytes_equal(s, "within") or bytes_equal(s, "denies") or bytes_equal(s, "repeat") or bytes_equal(s, "reversed")
+}
+fn std_type(s: []u8) -> bool {
+    for n in STD_NAMES { if bytes_equal(n, s) { return true } }
+    return bytes_equal(s, "f64") or bytes_equal(s, "f32") or bytes_equal(s, "bool") or bytes_equal(s, "str")
+}
+
+// ---------------------------------------------------------------- drawing
+fn tool(x: Px, y: Px, w: Px, s: str, bg: u32, fg: u32) { button(x, y, w, 26, s, bg, fg) }
+fn ide_draw(x: Px, y: Px, w: Px, h: Px, active: bool) {
+    let g = layout_of(w, h)
+    fill_rect(x, y, w, h, C_SIDE)
+    tools_draw(x, y, w)
+    tabs_draw(clamp(x + SIDE_W), clamp(y + TOOL_H), g.code_w)
+    side_draw(x, clamp(y + TOOL_H), clamp(h - TOOL_H))
+    code_draw(clamp(x + g.code_x), clamp(y + g.code_y), g.code_w, g.code_h, active)
+    panel_draw(clamp(x + SIDE_W), clamp(y + g.panel_y), clamp(w - SIDE_W - if show_view { VIEW_W } else { 0 }), clamp(h - g.panel_y))
+    if show_view { view_draw(clamp(x + g.view_x), clamp(y + TOOL_H), clamp(h - TOOL_H)) }
+    if toast.len > 0 and ticks < toast_end {
+        let tw = clamp(text_width(Font.Ui, toast.buf[0..toast.len]), 0..=900)
+        round_rect(x + (w - tw) / 2 - 16, y + g.panel_y - 40, tw + 32, 30, 8, C_KEY, 255, false)
+        label(Font.Ui, x + (w - tw) / 2, y + g.panel_y - 34, toast, INK)
+    }
+}
+fn tools_draw(x: Px, y: Px, w: Px) {
+    fill_rect(x, y, w, TOOL_H, C_BAR)
+    fill_rect(x, clamp(y + TOOL_H - 1), w, 1, C_EDGE)
+    let by = clamp(y + 7, Px)
+    if vstate == Vs.Paused {
+        tool(clamp(x + 10), by, 92, "Continue", C_OK, INK)
+        tool(clamp(x + 108), by, 74, "Step F10", C_EDGE, C_TEXT)
+        tool(clamp(x + 188), by, 84, "Enter F11", C_EDGE, C_TEXT)
+        tool(clamp(x + 278), by, 64, "Step out", C_EDGE, C_TEXT)
+        tool(clamp(x + 348), by, 70, "Stop", C_ERR, INK)
+    } else {
+        let busy = vm_alive()
+        tool(clamp(x + 10), by, 108, "Run  F5", if busy { C_EDGE } else { C_OK }, if busy { C_DIM } else { INK })
+        tool(clamp(x + 124), by, 98, "Step", C_EDGE, if busy { C_DIM } else { C_TEXT })
+        tool(clamp(x + 228), by, 74, "Stop", if busy { C_ERR } else { C_EDGE }, if busy { INK } else { C_DIM })
+        tool(clamp(x + 308), by, 122, "Format", C_EDGE, C_TEXT)
+    }
+    tool(clamp(x + w - 112), by, 102, if full_screen { "Window  F8" } else { "Full screen F8" }, C_EDGE, C_TEXT)
+    tool(clamp(x + w - 180), by, 62, "Canvas", if show_view { C_SEL } else { C_EDGE }, C_TEXT)
+    var t: Text = zero
+    var c = C_DIM
+    if vstate == Vs.Paused { text_str(mut t, "paused") } else if vm_alive() { text_str(mut t, "program running") } else if not is_borne(sh) { text_str(mut t, "plain text") } else if check_due > 0 { text_str(mut t, "checking…") } else if errors_n > 0 {
+        format(mut t, "{errors_n} error{if errors_n > 1 { \"s\" } else { \"\" }}")
+        c = C_ERR
+    } else {
+        if check_proofs == 0 { text_str(mut t, "safe: nothing to prove") } else { format(mut t, "safe: {check_proofs} proof{if check_proofs > 1 { \"s established\" } else { \" established\" }}") }
+        c = C_OK
+    }
+    let tx = clamp(x + 456, Px)
+    disc(tx, clamp(y + 20), 5, c)
+    label(Font.Ui, clamp(tx + 14), clamp(y + 11), t, if c == C_DIM { C_TEXT } else { c })
+}
+fn tab_width(t: 0..SHEETS) -> 0..=400 { return clamp(files[folios[t].file].name_len * 8 + 44) }
+fn tabs_draw(x: Px, y: Px, w: Px) {
+    fill_rect(x, y, w, TABS_H, C_SIDE)
+    var tx: i32 = x
+    for t in 0..SHEETS {
+        if not folios[t].open { continue }
+        let f = files[folios[t].file]
+        let tw = tab_width(t)
+        if tx + tw > x + w { break }
+        if t == sh {
+            fill_rect(tx, y, tw, TABS_H, C_BG)
+            fill_rect(tx, y, tw, 2, C_KEY)
+        }
+        latin(Font.Ui, clamp(tx + 12), clamp(y + 6), f.name[0..f.name_len], if t == sh { C_TEXT } else { C_DIM })
+        let ex = clamp(tx + tw - 16, Px)
+        let ey = clamp(y + 14, Px)
+        if folios[t].changed { disc(ex, ey, 4, C_KEY) } else {
+            let fx = f32(ex)
+            let fy = f32(ey)
+            stroke(fx - 3.0, fy - 3.0, fx + 3.0, fy + 3.0, 1.3, C_DIM)
+            stroke(fx + 3.0, fy - 3.0, fx - 3.0, fy + 3.0, 1.3, C_DIM)
+        }
+        tx = clamp(tx + tw)
+    }
+}
+const FILE_ROWS = 9
+fn side_draw(x: Px, y: Px, h: Px) {
+    fill_rect(clamp(x + SIDE_W - 1), y, 1, h, C_EDGE)
+    text(Font.Small, clamp(x + 14), clamp(y + 8), "FILES", C_DIM)
+    round_rect(clamp(x + SIDE_W - 34), clamp(y + 5), 22, 18, 5, C_EDGE, 255, false)
+    text(Font.Bold, clamp(x + SIDE_W - 27), clamp(y + 5), "+", C_TEXT)
+    var row: i32 = -side_top
+    for i in 0..FILES {
+        if not files[i].used { continue }
+        if 0 <= row < FILE_ROWS {
+            let ry = clamp(y + 28 + row * 22, Px)
+            let here = folios[sh].open and folios[sh].file == i
+            if here { fill_rect(x, ry, SIDE_W - 1, 22, C_SEL) }
+            let code_ = has_suffix(files[i], ".bn")
+            round_rect(clamp(x + 14), clamp(ry + 5), 9, 12, 2, if code_ { C_KEY } else { C_DIM }, 255, false)
+            latin(Font.Ui, clamp(x + 31), clamp(ry + 3), files[i].name[0..files[i].name_len], if here { C_TEXT } else { 0xFFB7C2C2 })
+        }
+        row = clamp(row + 1)
+    }
+    // program outline: functions and types of the document
+    let py = clamp(y + 40 + FILE_ROWS * 22, Px)
+    fill_rect(x, clamp(py - 6), SIDE_W - 1, 1, C_EDGE)
+    text(Font.Small, clamp(x + 14), py, "OUTLINE", C_DIM)
+    if not is_borne(sh) { return }
+    var oy: i32 = py + 20
+    let at_line = line_of(folios[sh].cur)
+    var holder: 0..=FSIZE + 1 = FSIZE + 1  // the declaration holding the caret
+    for l in 0..line_n { if l <= at_line and outline(l) != 0 { holder = l } }
+    for l in 0..line_n {
+        if oy + 18 > y + h { break }
+        let k = outline(l)
+        if k == 0 { continue }
+        let a: Pos = clamp(line_from(l) + k)
+        let e = word_end(a)
+        if l == holder { fill_rect(x, clamp(oy), 3, 18, C_KEY) }
+        if a <= e { latin(Font.Small, clamp(x + 14), clamp(oy + 2), leaf[sh][a..e], if k == 3 { C_CALL } else { C_TYPE }) }
+        oy = clamp(oy + 18)
+    }
+}
+fn outline(l: 0..=FSIZE) -> 0..=7 {        // length of the keyword that opens a declaration, space included
+    let a = line_from(l)
+    if char_at(a) == 'f' and char_at(a + 1) == 'n' and char_at(a + 2) == ' ' { return 3 }
+    if char_at(a) == 's' and char_at(a + 1) == 't' and char_at(a + 5) == 't' and char_at(a + 6) == ' ' { return 7 }
+    if char_at(a) == 'e' and char_at(a + 1) == 'n' and char_at(a + 3) == 'm' and char_at(a + 4) == ' ' { return 5 }
+    return 0
+}
+fn code_draw(x: Px, y: Px, w: Px, h: Px, active: bool) {
+    let old = set_clip(x, y, w, h)
+    fill_rect(x, y, w, h, C_BG)
+    if not folios[sh].open {
+        text_center(Font.Ui, x, clamp(y + h / 2), w, "Pick a file on the left, or + to create one.", C_DIM)
+        clip = old
+        return
+    }
+    let s = folios[sh]
+    let borne = is_borne(sh)
+    let here = line_of(s.cur)
+    let a = sel_from()
+    let b = sel_to()
+    let pair = if borne { match_brace(s.cur) } else { FSIZE + 1 }
+    let left = s.left
+    for l in s.top..s.top + h / ROW + 1 {
+        if l >= line_n { break }
+        let ly = clamp(y + 4 + (l - s.top) * ROW, Px)
+        if ly + ROW < clip.y0 or ly > clip.y1 { continue }
+        if l == here and a == b { fill_rect(x, ly, w, ROW, C_LINE) }
+        if l == pause_line { fill_rect(x, ly, w, ROW, if pause_bad { 0xFF4A2620 } else { 0xFF4A3E1E }) }
+        var num: Text = zero
+        format(mut num, "{l + 1}")
+        label(Font.Small, clamp(x + 36 - text_width(Font.Small, num.buf[0..num.len])), clamp(ly + 2), num, if l == here { C_TEXT } else { 0xFF4E6269 })
+        if l < MARKED { if stops[sh][l] { disc(clamp(x + 8), clamp(ly + 9), 4, C_ERR) } }
+        if l == pause_line { stroke(f32(x) + 38.0, f32(ly) + 9.0, f32(x) + 45.0, f32(ly) + 9.0, 3.0, C_KEY) }
+        let from = line_from(l)
+        let to = line_to(l)
+        var q: Paint_ = zero
+        if a < b and b > from and a <= to {    // selection
+            let c0 = max(max(a, from) - from - left, 0)
+            let c1 = max((if b > to { to - from + 1 } else { b - from }) - left, 0)
+            fill_rect(clamp(x + GUT + c0 * COLW), ly, clamp((c1 - c0) * COLW), ROW, C_SEL)
+        }
+        for p in from..to {
+            let col = p - from - left
+            let color = paint_at(mut q, p, borne)
+            if col < 0 { continue }
+            let cx = x + GUT + col * COLW
+            if cx > x + w { break }
+            if question == Ask.Find or question == Ask.Replace { if found_at(p) { fill_rect(cx, clamp(ly + 1), ask_text[0].len * COLW, ROW - 2, 0xFF5A4A1C) } }
+            if p == pair or pair <= FSIZE and p == s.cur { fill_rect(cx, clamp(ly + 1), COLW, ROW - 2, C_SEL) }
+            let c = char_at(p)
+            if c == ' ' {
+                if borne and col % 4 == 0 and p + 1 < to and p < from + indent_of(l) and col > 0 { fill_rect(cx, ly, 1, ROW, 0xFF1B3039) }
+            } else { glyph(Font.Mono, clamp(cx - 1), clamp(ly + 1), glyph_of(c), color) }
+        }
+        if tables_fresh() { for m in marks[0..marks_n] { if m.here and m.at <= to and m.end >= from and (m.line == l or m.at >= from) {
+            let c0 = max(m.at - from - left, 0)
+            let c1 = max(min(m.end, max(to, m.at + 1)) - from - left, 0)
+            for i in 0..clamp((c1 - c0) * COLW, 0..=1300) {
+                let wy = ly + 15 + (if (i / 2) % 2 == 0 { 0 } else { 1 })
+                fill_rect(clamp(x + GUT + c0 * COLW + i), clamp(wy), 1, 2, if m.warn { C_WARN } else { C_ERR })
+            }
+        } } }
+        if l == here and active and not to_program { fill_rect(clamp(x + GUT + (s.cur - from - left) * COLW), clamp(ly + 1), 2, ROW - 2, C_KEY) }
+    }
+    if line_n > rows_seen {                // scroll bar
+        let track = h - 8
+        let size = max(track * rows_seen / line_n, 24)
+        let ty = y + 4 + (track - size) * min(s.top, line_n - rows_seen) / max(line_n - rows_seen, 1)
+        round_rect(clamp(x + w - 9), clamp(ty), 5, clamp(size), 2, C_EDGE, 255, false)
+    }
+    if question != Ask.None { ask_draw(clamp(x + w - 372), clamp(y + 6)) } else {
+        if comp_n > 0 { comp_draw(x, y, w, h) } else if known_fact.len > 0 and tip.len == 0 { }
+        if tip.len > 0 { bubble(tip_x, tip_y, tip, x + w) }
+    }
+    clip = old
+}
+fn bubble(x0: Px, y: Px, t: Text, right: i32) {
+    let tw = clamp(text_width(Font.Small, t.buf[0..t.len]), 0..=1200)
+    let x = clamp(max(min(x0, right - tw - 26), 0), Px)
+    round_rect(x, y, tw + 20, 24, 6, C_EDGE, 255, false)
+    round_rect(clamp(x + 1), clamp(y + 1), tw + 18, 22, 5, 0xFF1A2E37, 255, false)
+    label(Font.Small, clamp(x + 10), clamp(y + 5), t, 0xFFCFE6DC)
+}
+fn indent_of(l: 0..=FSIZE) -> 0..=FSIZE {
+    let a = line_from(l)
+    var n: 0..=FSIZE = 0
+    while n < 400 and char_at(a + n) == ' ' { n += 1 }
+    return n
+}
+fn comp_draw(x: Px, y: Px, w: Px, h: Px) {
+    let s = folios[sh]
+    let l = line_of(s.cur)
+    let from = line_from(l)
+    let a = word_start(s.cur)
+    let rows = min(comp_n, 8)
+    let top = if comp_sel >= 8 { comp_sel - 7 } else { 0 }
+    let bh = rows * 20 + 8 + 22
+    var by = y + 4 + (l - s.top + 1) * ROW + 2
+    if by + bh > y + h { by = by - bh - ROW - 4 }
+    let bx = clamp(min(x + GUT + (a - from - s.left) * COLW - 8, x + w - 330), Px)
+    round_rect(bx, clamp(by), 322, clamp(bh), 7, C_EDGE, 255, false)
+    round_rect(clamp(bx + 1), clamp(by + 1), 320, clamp(bh - 2), 6, 0xFF14262E, 255, false)
+    for r in 0..rows {
+        let k = top + r
+        if k >= comp_n { break }
+        let q = known[comp[k]]
+        let ry = by + 4 + r * 20
+        if k == comp_sel { fill_rect(clamp(bx + 4), clamp(ry), 314, 20, C_SEL) }
+        let c = match q.kind {
+            Kn.Func, Kn.Builtin => C_CALL
+            Kn.Word => C_KEY
+            Kn.Type, Kn.Case => C_TYPE
+            else => C_TEXT
+        }
+        latin(Font.Mono, clamp(bx + 12), clamp(ry + 1), q.name[0..q.n], c)
+        let kind_ = match q.kind {
+            Kn.Local => "variable"
+            Kn.Func => "function"
+            Kn.Global => "global"
+            Kn.Type => "type"
+            Kn.Builtin => "language"
+            Kn.Word => "keyword"
+            Kn.Field => "field"
+            Kn.Case => "variant"
+        }
+        text(Font.Small, clamp(bx + 312 - text_width(Font.Small, kind_)), clamp(ry + 3), kind_, C_NOTE)
+    }
+    let q = known[comp[min(comp_sel, COMPS - 1)]]
+    let old = set_clip(clamp(bx + 8), clamp(by), 306, clamp(bh))
+    text(Font.Small, clamp(bx + 12), clamp(by + bh - 20), q.sig[0..q.sn], C_DIM)
+    clip = old
+}
+fn ask_draw(x: Px, y: Px) {
+    let two = question == Ask.Replace
+    let title = match question {
+        Ask.Find => "Search"
+        Ask.Replace => "Replace"
+        Ask.Line => "Go to line"
+        Ask.NewName => "Name of the new file"
+        else => "Rename everywhere"
+    }
+    round_rect(x, y, 360, if two { 86 } else { 58 }, 8, C_EDGE, 255, false)
+    text(Font.Small, clamp(x + 12), clamp(y + 6), title, C_DIM)
+    if question == Ask.Find or two {
+        var t: Text = zero
+        format(mut t, "{count_found()} found")
+        label(Font.Small, clamp(x + 348 - text_width(Font.Small, t.buf[0..t.len])), clamp(y + 6), t, C_DIM)
+    }
+    for k in 0..if two { 2 } else { 1 } {
+        let fy = clamp(y + 24 + k * 28, Px)
+        round_rect(clamp(x + 10), fy, if two { 250 } else { 340 }, 24, 5, C_SIDE, 255, false)
+        latin(Font.Mono, clamp(x + 18), clamp(fy + 3), ask_text[k].buf[0..ask_text[k].len], C_TEXT)
+        if k == ask_field { fill_rect(clamp(x + 18 + ask_text[k].len * COLW), clamp(fy + 4), 2, 16, C_KEY) }
+    }
+    if two { tool(clamp(x + 268), clamp(y + 51), 82, "All", C_KEY, INK) }
+}
+fn panel_draw(x: Px, y: Px, w: Px, h: Px) {
+    let old = set_clip(x, y, w, h)
+    fill_rect(x, y, w, h, C_SIDE)
+    fill_rect(x, y, w, 1, C_EDGE)
+    var t: Text = zero
+    format(mut t, "Problems  {marks_n}")
+    label(Font.Ui, clamp(x + 14), clamp(y + 6), t, if panel_ == Panel.Problems { C_TEXT } else { C_DIM })
+    text(Font.Ui, clamp(x + 134), clamp(y + 6), "Console", if panel_ == Panel.Console { C_TEXT } else { C_DIM })
+    fill_rect(clamp(x + if panel_ == Panel.Problems { 14 } else { 134 }), clamp(y + 25), if panel_ == Panel.Problems { 92 } else { 56 }, 2, C_KEY)
+    // on the right: what is proven at the caret, otherwise the position
+    if folios[sh].open {
+        t = zero
+        if known_fact.len > 0 { t = known_fact } else {
+            let l = line_of(folios[sh].cur)
+            format(mut t, "line {l + 1}, column {folios[sh].cur - line_from(l) + 1}")
+        }
+        let tw = text_width(Font.Small, t.buf[0..t.len])
+        label(Font.Small, clamp(max(x + w - 12 - tw, x + 210)), clamp(y + 8), t, if known_fact.len > 0 { C_TYPE } else { C_DIM })
+    }
+    var row: i32 = y + 32
+    if panel_ == Panel.Problems {
+        if marks_n == 0 { text(Font.Ui, clamp(x + 16), clamp(y + 40), if vm_alive() { "The program is running." } else if is_borne(sh) { "Nothing to report." } else { "" }, C_DIM) }
+        for k in panel_top..marks_n {
+            if row > y + h { break }
+            let m = marks[k]
+            let d = diags[m.d]
+            let c = if m.warn { C_WARN } else { C_ERR }
+            disc(clamp(x + 20), clamp(row + 9), 4, c)
+            t = zero
+            if d.code > 0 { format(mut t, "{if m.warn { \"W\" } else { \"E\" }}{d.code / 100}{d.code / 10 % 10}{d.code % 10}  ") }
+            if m.here { format(mut t, "line {m.line + 1}: ") } else {
+                for q in mods[m.mod].name.buf[0..mods[m.mod].name.len] { text_push(mut t, q) }
+                format(mut t, ", line {m.line + 1}: ")
+            }
+            for q in d.msg.buf[0..d.msg.len] { text_push(mut t, q) }
+            label(Font.Ui, clamp(x + 32), clamp(row), t, C_TEXT)
+            label(Font.Small, clamp(x + 32), clamp(row + 18), d.help, C_DIM)
+            if has_fix(m) {
+                let bx = clamp(x + w - 176, Px)
+                fill_rect(clamp(bx - 8), clamp(row - 2), 184, 38, C_SIDE)
+                tool(bx, clamp(row + 3), 164, fix_name(d.fix), C_KEY, INK)
+            }
+            row = clamp(row + 40)
+        }
+    } else { console_draw(x, clamp(y + 32), w, clamp(h - 34)) }
+    clip = old
+}
+fn console_draw(x: Px, y: Px, w: Px, h: Px) {
+    // start of the last visible lines
+    let rows = max(h / 17 - (if vstate == Vs.Broken { 1 } else { 0 }), 1)
+    let first = if vout_n > OUTS { vout_n - OUTS } else { 0 }
+    var p = vout_n
+    var need_ = rows + panel_top
+    if p > first { if vout[(p - 1) % OUTS] == '\n' { need_ = clamp(need_ + 1, 0..=2000) } }
+    var skip_ = need_
+    while p > first {
+        if vout[(p - 1) % OUTS] == '\n' {
+            skip_ -= 1
+            if skip_ <= 0 { break }
+        }
+        p -= 1
+    }
+    var cy: i32 = y
+    var t: Text = zero
+    let last: u64 = min(vout_n, 1 << 60)
+    for i in p..last + 1 {
+        let c = if i < vout_n { vout[i % OUTS] } else { '\n' }
+        if c == '\n' {
+            if cy + 17 > y + rows * 17 + 2 { break }
+            label(Font.Mono, clamp(x + 16), clamp(cy), t, C_TEXT)
+            cy = clamp(cy + 17)
+            t = zero
+        } else { text_push(mut t, c) }
+    }
+    if vstate == Vs.Broken {
+        t = zero
+        text_str(mut t, "Stop: ")
+        for c in vwhy.buf[0..vwhy.len] { text_push(mut t, c) }
+        label(Font.Ui, clamp(x + 16), clamp(y + h - 17), t, C_ERR)
+    } else if vstate == Vs.Off or vout_n == 0 and not vm_alive() {
+        text(Font.Ui, clamp(x + 16), clamp(y + 8), if vstate == Vs.Off { "F5 runs the program: what it prints appears here." } else { "Finished without printing anything." }, C_DIM)
+    }
+}
+fn view_draw(x: Px, y: Px, h: Px) {
+    fill_rect(x, y, VIEW_W, h, C_SIDE)
+    fill_rect(x, y, 1, h, C_EDGE)
+    if vstate == Vs.Paused and not vdrawn {
+        vars_draw(x, clamp(y + 10), VIEW_W, clamp(y + h))
+        return
+    }
+    let ox = clamp(x + 8, Px)
+    let oy = clamp(y + 8, Px)
+    if to_program { round_rect(clamp(ox - 3), clamp(oy - 3), VW + 6, VH + 6, 4, C_KEY, 255, false) }
+    for j in 0..VH {
+        let sy = oy + j
+        if sy < clip.y0 or sy >= clip.y1 { continue }
+        for i in 0..VW {
+            let sx = ox + i
+            if clip.x0 <= sx < clip.x1 { back[sy][sx] = shot[j][i] }
+        }
+    }
+    let ty = clamp(oy + VH + 10, Px)
+    if vstate == Vs.Paused {
+        vars_draw(x, ty, VIEW_W, clamp(y + h))
+        return
+    }
+    var t: Text = zero
+    if vm_alive() {
+        if run_mips < 1000 { format(mut t, "{run_mips},000 instructions per second") } else { format(mut t, "{run_mips / 1000} million instructions per second") }
+        label(Font.Small, ox, ty, t, C_DIM)
+        text(Font.Small, ox, clamp(ty + 18), if to_program { "The keyboard belongs to the program. Esc returns it to the editor." } else { "Click the canvas to give it the keyboard." }, C_DIM)
+    } else { text(Font.Small, ox, ty, "Canvas: 400 × 300, drawn by the program.", C_DIM) }
+}
+
+// ---------------------------------------------------------------- search
+fn found_at(p: Pos) -> bool {
+    let n = ask_text[0].len
+    if n == 0 or p + n > folios[sh].len { return false }
+    for i in 0..n { if char_at(p + i) != ask_text[0].buf[i] { return false } }
+    return true
+}
+fn count_found() -> 0..=FSIZE {
+    var n: 0..=FSIZE = 0
+    for p in 0..folios[sh].len { if found_at(p) { n = clamp(n + 1) } }
+    return n
+}
+fn find_next(from: Pos) -> bool {
+    let n = folios[sh].len
+    for k in 0..=n {
+        let p = clamp((from + k) % (n + 1), Pos)
+        if found_at(p) {
+            folios[sh].anchor = p
+            folios[sh].cur = clamp(p + ask_text[0].len)
+            show_cursor()
+            return true
+        }
+    }
+    return false
+}
+fn replace_all(whole: bool) {
+    var n = 0
+    var p: Pos = 0
+    let keep_cur = folios[sh].cur
+    group = wrap(group + 1)
+    let w = ask_text[0].len
+    if w == 0 { return }
+    while p < folios[sh].len and p < FSIZE and n < 1000 {
+        if found_at(p) and (not whole or not is_word(char_at(p - 1)) and not is_word(char_at(p + w))) {
+            edit(p, w, ask_text[1].buf[0..ask_text[1].len], false)
+            p = folios[sh].cur
+            n += 1
+        } else { p += 1 }
+    }
+    group = wrap(group + 1)
+    folios[sh].cur = min(keep_cur, folios[sh].len)
+    folios[sh].anchor = folios[sh].cur
+    show_cursor()
+    toast = zero
+    format(mut toast, "{n} replaced")
+    toast_end = clamp(ticks + 200)
+}
+fn match_brace(p: Pos) -> 0..=FSIZE + 1 {  // matching brace, bracket or parenthesis
+    let c = char_at(p)
+    let o = match c {
+        '{' => '}'
+        '(' => ')'
+        '[' => ']'
+        '}' => '{'
+        ')' => '('
+        ']' => '['
+        else => return FSIZE + 1
+    }
+    let ahead = c == '{' or c == '(' or c == '['
+    var depth: 0..=FSIZE = 0
+    for k in 0..6000 {
+        let q = if ahead { p + k } else { p - k }
+        if q < 0 or q >= folios[sh].len { return FSIZE + 1 }
+        if char_at(q) == c { depth = clamp(depth + 1) }
+        if char_at(q) == o { depth = clamp(depth - 1) }
+        if depth == 0 { return clamp(q) }
+    }
+    return FSIZE + 1
+}
+
+// ---------------------------------------------------------------- mouse
+fn pos_under(px: Px, py: Px, g: Frame_) -> Pos {
+    let s = folios[sh]
+    let l = s.top + max((py - g.code_y - 4), 0) / ROW
+    if l >= line_n { return s.len }
+    let col = max((px - g.code_x - GUT + 3), 0) / COLW + s.left
+    return clamp(min(line_from(clamp(l)) + col, line_to(clamp(l))))
+}
+fn move_to(p: Pos, extend: bool) {
+    folios[sh].cur = min(p, folios[sh].len)
+    if not extend { folios[sh].anchor = folios[sh].cur }
+    let l = line_of(folios[sh].cur)
+    folios[sh].goal = clamp(folios[sh].cur - line_from(l))
+    comp_n = 0
+    tip = zero
+    known_fact = fact_text(folios[sh].cur)
+    show_cursor()
+    refresh(App.Ide)
+}
+fn ide_click(px: Px, py: Px, w: Px, h: Px) {
+    let g = layout_of(w, h)
+    comp_n = 0
+    tip = zero
+    refresh(App.Ide)
+    if py < TOOL_H {
+        if inside(px, py, w - 112, 7, 102, 26) { toggle_full() }
+        if inside(px, py, w - 180, 7, 62, 26) {
+            show_view = not show_view
+            show_cursor()
+        }
+        if vstate == Vs.Paused {
+            if inside(px, py, 10, 7, 92, 26) { resume(0) } else if inside(px, py, 108, 7, 74, 26) { resume(2) } else if inside(px, py, 188, 7, 84, 26) { resume(1) } else if inside(px, py, 278, 7, 64, 26) { resume(3) } else if inside(px, py, 348, 7, 70, 26) { ide_stop() }
+            return
+        }
+        if inside(px, py, 10, 7, 108, 26) { ide_run(false) }
+        if inside(px, py, 124, 7, 98, 26) { ide_run(true) }
+        if inside(px, py, 228, 7, 74, 26) { ide_stop() }
+        if inside(px, py, 308, 7, 122, 26) { tidy_up() }
+        return
+    }
+    if px < SIDE_W {
+        side_click(px, clamp(py - TOOL_H))
+        return
+    }
+    if show_view and px >= g.view_x {
+        if py < TOOL_H + VH + 16 and vm_alive() and vstate != Vs.Paused { to_program = true }
+        return
+    }
+    to_program = false
+    if py < TOOL_H + TABS_H {
+        var tx = SIDE_W
+        for t in 0..SHEETS {
+            if not folios[t].open { continue }
+            let tw = tab_width(t)
+            if px >= tx and px < tx + tw {
+                if px > tx + tw - 26 { close_sheet(t) } else { show_sheet(t) }
+                return
+            }
+            tx = clamp(tx + tw, i32)
+        }
+        return
+    }
+    if py >= g.panel_y {
+        panel_click(clamp(px - SIDE_W), clamp(py - g.panel_y), clamp(g.code_w))
+        return
+    }
+    if not folios[sh].open { return }
+    if question != Ask.None {
+        let ax = g.code_x + g.code_w - 372
+        let ay = g.code_y + 6
+        if inside(px, py, ax, ay, 360, if question == Ask.Replace { 86 } else { 58 }) {
+            if question == Ask.Replace {
+                if inside(px, py, ax + 268, ay + 51, 82, 26) { replace_all(false) } else { ask_field = if py > ay + 50 { 1 } else { 0 } }
+            }
+            return
+        }
+        question = Ask.None
+    }
+    let p = pos_under(px, py, g)
+    if px < g.code_x + 40 {                // margin: breakpoint
+        let l = line_of(p)
+        toggle_stop(l)
+        return
+    }
+    if ctrl {
+        move_to(p, false)
+        go_definition()
+        return
+    }
+    let double = ticks - last_press < 35 and p == folios[sh].cur
+    last_press = ticks
+    if double {
+        folios[sh].anchor = word_start(p)
+        folios[sh].cur = word_end(p)
+        return
+    }
+    move_to(p, shift)
+    selecting = true
+}
+fn toggle_stop(l: 0..=FSIZE) {
+    if l < MARKED {
+        stops[sh][l] = not stops[sh][l]
+        if vm_alive() { set_stops() }
+        refresh(App.Ide)
+    }
+}
+fn side_click(px: Px, py: Px) {
+    if py < 26 {
+        if px > SIDE_W - 38 { start_ask(Ask.NewName) }
+        return
+    }
+    if py < 28 + FILE_ROWS * 22 {
+        let want = (py - 28) / 22 + side_top
+        var row = 0
+        for i in 0..FILES { if files[i].used {
+            if row == want {
+                ide_open_file(i)
+                return
+            }
+            row = clamp(row + 1)
+        } }
+        return
+    }
+    if not is_borne(sh) { return }
+    let want = (py - (60 + FILE_ROWS * 22)) / 18
+    var row = 0
+    for l in 0..line_n { if outline(l) != 0 {
+        if row == want {
+            folios[sh].top = clamp(l - 2)
+            move_to(line_from(l), false)
+            return
+        }
+        row = clamp(row + 1)
+    } }
+}
+fn panel_click(px: Px, py: Px, w: Px) {
+    if py < 28 {
+        if px < 126 { panel_ = Panel.Problems } else if px < 210 { panel_ = Panel.Console }
+        panel_top = 0
+        return
+    }
+    if panel_ == Panel.Problems {
+        let k = (py - 32) / 40 + panel_top
+        if 0 <= k < marks_n {
+            let m = marks[k]
+            if px > w - 180 and has_fix(m) {
+                apply_fix(m)
+                return
+            }
+            if m.here { move_to(m.at, false) } else { _ = go_source(diags[m.d].at) }
+        }
+    }
+}
+fn ide_drag(px: Px, py: Px) {              // mouse moved, button held or not
+    let g = ide_frame()
+    if selecting {
+        move_to(pos_under(px, py, g), true)
+        return
+    }
+    if tip.len > 0 {
+        tip = zero
+        refresh(App.Ide)
+    }
+    let over_code = px > g.code_x + GUT and px < g.code_x + g.code_w and py > g.code_y and py < g.panel_y
+    tip_due = if over_code and question == Ask.None and comp_n == 0 { clamp(ticks + 40) } else { 0 }
+}
+fn hover_tip() {
+    let w = wins[App.Ide.index]
+    let g = ide_frame()
+    let px = clamp(mouse_x - w.x, Px)
+    let py = clamp(mouse_y - w.y - TITLE, Px)
+    if not ide_front() or not is_borne(sh) { return }
+    let p = pos_under(clamp(px - 4), py, g)
+    let l = line_of(p)
+    if py > g.code_y + 4 + (l - folios[sh].top + 1) * ROW or px > g.code_x + GUT + (line_to(l) - line_from(l) - folios[sh].left) * COLW { return }
+    for m in marks[0..marks_n] { if m.here and p >= m.at and p < m.end and tables_fresh() {
+        tip = diags[m.d].msg
+        place_tip()
+        return
+    } }
+    tip = fact_text(p)
+    if tip.len > 0 { place_tip() }
+}
+fn place_tip() {
+    tip_x = clamp(mouse_x - 10)
+    tip_y = clamp(mouse_y + 20)
+    refresh(App.Ide)
+}
+fn ide_wheel(up: i32) {
+    let w = wins[App.Ide.index]
+    let g = ide_frame()
+    let px = mouse_x - w.x
+    let py = mouse_y - w.y - TITLE
+    tip = zero
+    if px < SIDE_W {
+        side_top = clamp(side_top + up)
+    } else if py >= g.panel_y {
+        if panel_ == Panel.Problems { panel_top = clamp(max(min(panel_top + up, marks_n - 1), 0)) } else { panel_top = clamp(panel_top - up * 2) }
+    } else {
+        folios[sh].top = clamp(min(folios[sh].top + up * 3, max(line_n - 3, 0)))
+    }
+    refresh(App.Ide)
+}
+
+// ---------------------------------------------------------------- keyboard
+fn start_ask(a: Ask) {
+    question = a
+    ask_field = 0
+    let s = sel_from()
+    let e = sel_to()
+    if a == Ask.Find or a == Ask.Replace {
+        ask_text[0] = zero
+        if s < e and e - s < 40 {
+            ask_text[0] = zero
+            for k in s..e { text_push(mut ask_text[0], char_at(k)) }
+        }
+        ask_text[1] = zero
+    } else if a == Ask.Rename {
+        let p = folios[sh].cur
+        ask_text[0] = zero
+        for k in word_start(p)..word_end(p) { text_push(mut ask_text[0], char_at(k)) }
+        if ask_text[0].len == 0 {
+            question = Ask.None
+            note_("place the cursor on a name")
+            return
+        }
+        ask_text[1] = ask_text[0]
+        ask_text[0] = zero
+    } else { ask_text[0] = zero }
+    to_program = false
+    refresh(App.Ide)
+}
+fn ask_enter() {
+    match question {
+        Ask.Find => _ = find_next(folios[sh].cur)
+        Ask.Replace => {
+            if sel_from() < sel_to() and found_at(sel_from()) { put_bytes(ask_text[1].buf[0..ask_text[1].len], false) }
+            _ = find_next(folios[sh].cur)
+        }
+        Ask.Line => {
+            var n: 0..=1000000 = 0
+            for c in ask_text[0].buf[0..ask_text[0].len] { if '0' <= c <= '9' { n = clamp(n * 10 + (c - '0')) } }
+            question = Ask.None
+            move_to(line_from(clamp(n - 1)), false)
+        }
+        Ask.NewName => {
+            if ask_text[0].len > 0 and ask_text[0].len <= 21 {
+                var dotted = false
+                for c in ask_text[0].buf[0..ask_text[0].len] { if c == '.' { dotted = true } }
+                if not dotted { text_str(mut ask_text[0], ".bn") }
+                new_program()
+            }
+            question = Ask.None
+        }
+        Ask.Rename => {
+            let was = ask_text[1]
+            ask_text[1] = ask_text[0]
+            ask_text[0] = was
+            question = Ask.None
+            if ask_text[1].len > 0 { replace_all(true) }
+        }
+        Ask.None => { }
+    }
+}
+fn new_program() {
+    let n = ask_text[0].len
+    if let old = fs_find(ask_text[0].buf[0..n]) {
+        ide_open_file(old)
+        return
+    }
+    let i = fs_create(ask_text[0].buf[0..n]) else {
+        note_("disk full: 32 files at most")
+        return
+    }
+    let made = fs_write(i, if has_suffix(files[i], ".bn") { fs_text("fn main() {{\n    print(\"Hello\")\n}}\n") } else { 0 })
+    if made { ide_open_file(i) }
+}
+fn ask_key(k: Key) {
+    match k {
+        Key.Esc => {
+            question = Ask.None
+            folios[sh].anchor = folios[sh].cur
+        }
+        Key.Enter => ask_enter()
+        Key.Tab => { if question == Ask.Replace { ask_field = 1 - ask_field } }
+        Key.Back => { if ask_text[ask_field].len > 0 { ask_text[ask_field].len -= 1 } }
+        Key.Char(c) => { if ask_text[ask_field].len < 40 {
+            text_push(mut ask_text[ask_field], c)
+            if question == Ask.Find { _ = find_next(sel_from()) }
+        } }
+        Key.Ctrl(c) => { if c == 'f' { question = Ask.None } }
+        else => { }
+    }
+    refresh(App.Ide)
+}
+fn go_definition() {
+    let p = folios[sh].cur
+    let a = word_start(p)
+    let b = word_end(p)
+    if a >= b { return }
+    for k in 0..known_n {
+        let q = known[k]
+        if q.there and q.at <= FSIZE and bytes_equal(q.name[0..q.n], leaf[sh][a..b]) and q.mod < mod_n {
+            if let i = fs_find(mods[q.mod].name.buf[0..mods[q.mod].name.len]) {
+                if folios[sh].file != i { ide_open_file(i) }
+                folios[sh].top = clamp(line_of(q.at) - 4)
+                move_to(q.at, false)
+            }
+            return
+        }
+    }
+    note_("defined in the language, or a local variable")
+}
+fn ide_line(down: bool, extend: bool) {
+    let s = folios[sh]
+    let l = line_of(s.cur)
+    if not down and l == 0 {
+        move_to(0, extend)
+        return
+    }
+    let l2: 0..=FSIZE = if down { clamp(l + 1) } else { clamp(l - 1) }
+    if l2 >= line_n { return }
+    let goal = s.goal
+    move_to(clamp(min(line_from(l2) + goal, line_to(l2))), extend)
+    folios[sh].goal = goal
+}
+fn indent_block(more: bool) {              // selection of several lines, or Shift+Tab
+    let a = line_of(sel_from())
+    let b = line_of(sel_to())
+    group = wrap(group + 1)
+    for l in a..=b {
+        let p = line_from(l)
+        if more { if line_to(l) > p { edit(p, 0, "    ", false) } } else { edit(p, min(indent_of(l), 4), "", false) }
+    }
+    group = wrap(group + 1)
+    folios[sh].anchor = line_from(a)
+    folios[sh].cur = line_to(b)
+}
+fn toggle_comment() {
+    let a = line_of(sel_from())
+    let b = line_of(sel_to())
+    var all = true
+    for l in a..=b { let p = line_from(l) + indent_of(l)
+        if p < line_to(l) and not (char_at(p) == '/' and char_at(p + 1) == '/') { all = false } }
+    group = wrap(group + 1)
+    for l in a..=b {
+        let p: Pos = clamp(line_from(l) + indent_of(l))
+        if p >= line_to(l) { continue }
+        if all { edit(p, if char_at(p + 2) == ' ' { 3 } else { 2 }, "", false) } else { edit(p, 0, "// ", false) }
+    }
+    group = wrap(group + 1)
+}
+fn copy_selection() {
+    let a = sel_from()
+    let n = max(sel_to() - a, 0)
+    if n == 0 { return }
+    for i in 0..n { clipb[i] = char_at(a + i) }
+    clip_n = n
+}
+fn ide_ctrl(c: u8) {
+    match c {
+        's' => {
+            save_sheet(sh)
+            note_("saved")
+        }
+        'z' => undo_(true)
+        'y' => undo_(false)
+        'a' => {
+            folios[sh].anchor = 0
+            folios[sh].cur = folios[sh].len
+        }
+        'c' => copy_selection()
+        'x' => {
+            copy_selection()
+            if sel_from() < sel_to() { put_bytes("", false) }
+        }
+        'v' => put_bytes(clipb[0..clip_n], false)
+        'f' => start_ask(Ask.Find)
+        'h' => start_ask(Ask.Replace)
+        'g' => start_ask(Ask.Line)
+        'n' => start_ask(Ask.NewName)
+        'r' => ide_run(false)
+        'i' => tidy_up()
+        'w' => close_sheet(sh)
+        ' ' => complete()
+        '/', ':' => toggle_comment()
+        'd' => {                           // duplicates the line
+            let l = line_of(folios[sh].cur)
+            let a = line_from(l)
+            let b = line_to(l)
+            if b < FSIZE and a <= b {
+                let cur = folios[sh].cur
+                let n = b - a
+                for i in 0..n { clip_line[i + 1] = char_at(a + i) }
+                clip_line[0] = '\n'
+                edit(b, 0, clip_line[0..n + 1], false)
+                move_to(clamp(cur + n + 1), false)
+            }
+        }
+        else => { }
+    }
+}
+var clip_line: [FSIZE + 1]u8 = zero
+fn ide_key(k: Key) {
+    if to_program {
+        match k {
+            Key.Esc => {
+                to_program = false
+                refresh(App.Ide)
+                return
+            }
+            Key.F(n) => { }
+            Key.Ctrl(c) => { }
+            else => return
+        }
+    }
+    match k {
+        Key.F(n) => {
+            match n {
+                2 => { if is_borne(sh) { start_ask(Ask.Rename) } }
+                5 => { if shift { ide_stop() } else { ide_run(false) } }
+                8 => toggle_full()
+                9 => toggle_stop(line_of(folios[sh].cur))
+                10 => { if vstate == Vs.Paused { resume(2) } else { ide_run(true) } }
+                11 => { if vstate == Vs.Paused { resume(if shift { 3 } else { 1 }) } }
+                12 => go_definition()
+                else => { }
+            }
+            refresh(App.Ide)
+            return
+        }
+        else => { }
+    }
+    if question != Ask.None {
+        ask_key(k)
+        return
+    }
+    if not folios[sh].open {
+        match k {
+            Key.Ctrl(c) => { if c == 'n' { start_ask(Ask.NewName) } }
+            else => { }
+        }
+        return
+    }
+    refresh(App.Ide)
+    tip = zero
+    let s = folios[sh]
+    if comp_n > 0 {
+        match k {
+            Key.Up => {
+                comp_sel = clamp(comp_sel - 1)
+                comp_moved = true
+                return
+            }
+            Key.Down => {
+                if comp_sel + 1 < comp_n { comp_sel += 1 }
+                comp_moved = true
+                return
+            }
+            Key.Tab => {
+                accept()
+                return
+            }
+            Key.Enter => { if comp_moved {
+                accept()
+                return
+            } }
+            Key.Esc => {
+                comp_n = 0
+                return
+            }
+            else => { }
+        }
+    }
+    match k {
+        Key.Char(c) => {
+            if c == '}' and s.cur == s.anchor {     // closing brace at the start of a line: moves back one step
+                let l = line_of(s.cur)
+                if s.cur == line_from(l) + indent_of(l) and indent_of(l) >= 4 { edit(clamp(s.cur - 4), 4, "", false) }
+            }
+            put_byte(c, true)
+            complete()
+            return
+        }
+        Key.Enter => {
+            comp_n = 0
+            let a = sel_from()
+            let l = line_of(a)
+            var t: Text = zero
+            text_str(mut t, "\n")
+            for _ in 0..min(indent_of(l), max(a - line_from(l), 0)) { text_push(mut t, ' ') }
+            var e = a
+            while e > line_from(l) and char_at(e - 1) == ' ' { e -= 1 }
+            if is_borne(sh) and (char_at(e - 1) == '{' or char_at(e - 1) == '(' or char_at(e - 1) == '[') { text_str(mut t, "    ") }
+            put_bytes(t.buf[0..t.len], false)
+            check_due = ticks              // line finished: check right away
+            return
+        }
+        Key.Back => {
+            if s.cur != s.anchor { put_bytes("", false) } else if s.cur > 0 {
+                let l = line_of(s.cur)
+                let col = s.cur - line_from(l)
+                let n: Pos = if col > 0 and col == indent_of(l) { clamp((col + 3) % 4 + 1) } else { 1 }
+                edit(clamp(s.cur - n), n, "", false)
+            }
+            if comp_n > 0 { complete() }
+            return
+        }
+        Key.Delete => {
+            if s.cur != s.anchor { put_bytes("", false) } else { edit(s.cur, 1, "", false) }
+            return
+        }
+        Key.Tab => {
+            if shift or line_of(sel_from()) != line_of(sel_to()) { indent_block(not shift) } else { put_bytes("    ", false) }
+            return
+        }
+        Key.Esc => {
+            folios[sh].anchor = s.cur
+            return
+        }
+        Key.Ctrl(c) => {
+            comp_n = 0
+            ide_ctrl(c)
+            return
+        }
+        Key.Left => {
+            if ctrl {
+                var p = s.cur
+                while p > 0 and not is_word(char_at(p - 1)) { p -= 1 }
+                move_to(word_start(p), shift)
+            } else { move_to(if s.cur != s.anchor and not shift { sel_from() } else { clamp(s.cur - 1) }, shift) }
+        }
+        Key.Right => {
+            if ctrl {
+                var p: Pos = s.cur
+                while p < s.len and p < FSIZE and not is_word(char_at(p)) { p += 1 }
+                move_to(word_end(p), shift)
+            } else { move_to(if s.cur != s.anchor and not shift { sel_to() } else { clamp(s.cur + 1) }, shift) }
+        }
+        Key.Up => ide_line(false, shift)
+        Key.Down => ide_line(true, shift)
+        Key.PageUp => { for _ in 0..rows_seen { ide_line(false, shift) } }
+        Key.PageDown => { for _ in 0..rows_seen { ide_line(true, shift) } }
+        Key.Home => {
+            let l = line_of(s.cur)
+            let p = line_from(l) + indent_of(l)
+            move_to(if ctrl { 0 } else if s.cur == p { line_from(l) } else { clamp(p) }, shift)
+        }
+        Key.End => move_to(if ctrl { s.len } else { line_to(line_of(s.cur)) }, shift)
+        else => { }
+    }
+}

@@ -1,0 +1,70 @@
+// BorneOS: measurements. Each organ of the system times itself (terminal command `bench`).
+const PERFS = 24
+struct Perf { name: str, us: u64, bytes: u64, runs: u32 }
+var perfs: [PERFS]Perf = [Perf(name: "", us: 0, bytes: 0, runs: 0) repeat PERFS]
+var perf_n: 0..=PERFS = 0
+var tsc_us: 1..=1000000 = 1000             // cycles per microsecond
+var boot_start: u64 = 0                    // cycles on entering the kernel
+
+fn boot_mark(name: str) { print("STAGE {name} {clamp(cycles() - boot_start, 0..=1000000000000000) / 1000} kcycles") }
+// Calibrates the processor counter against the 100 Hz clock.
+fn perf_calibrate() {
+    var t = ticks
+    while ticks == t { idle() }
+    t = ticks
+    let c0 = cycles()
+    while ticks < t + 10 { idle() }
+    tsc_us = clamp(clamp(cycles() - c0, 0..=1000000000000) / 100000)
+}
+fn perf_note(name: str, start: u64, bytes: u64, runs: 1..=1000000) {
+    let us = clamp(cycles() - start, 0..=1000000000000000) / tsc_us
+    if perf_n < PERFS {
+        perfs[perf_n] = Perf(name: name, us: us / runs, bytes: bytes, runs: runs)
+        perf_n += 1
+    }
+    print("BENCH {name} | {us * 1000 / runs} ns | {bytes} B")
+    var t: Text = zero
+    let one = us * 1000 / runs             // nanoseconds
+    if one < 100000 { format(mut t, "  {one / 1000}.{one / 100 % 10} µs  ") } else { format(mut t, "  {one / 1000000}.{one / 100000 % 10} ms  ") }
+    text_str(mut t, name)
+    say(t)
+}
+fn perf_all() {
+    let screen = W * H * 4
+    let full = Rect(x0: 0, y0: 0, x1: W, y1: H)
+    perf_n = 0
+    perf_calibrate()
+    var t = cycles()
+    for _ in 0..20 { compose(full) }
+    perf_note("full desktop redrawn", t, screen, 20)
+    t = cycles()
+    for _ in 0..20 { present(full) }
+    perf_note("frame sent to the screen", t, screen, 20)
+    for a in ALL {
+        let was = wins[a.index].open
+        wins[a.index].open = true
+        t = cycles()
+        for _ in 0..10 { draw_app(a, true) }
+        perf_note(TITLES[a.index], t, 0, 10)
+        wins[a.index].open = was
+    }
+    let f = fs_create("bench.tmp") else return
+    t = cycles()
+    for _ in 0..8 { _ = fs_write(f, FSIZE) }
+    perf_note("16 KiB file written", t, FSIZE, 8)
+    t = cycles()
+    for _ in 0..8 { _ = fs_read(f) }
+    perf_note("16 KiB file read", t, FSIZE, 8)
+    print("BENCH direct access {dma_port}")
+    _ = fs_delete(f)
+    let old = sh
+    if let i = fs_find("bricks.bn") {
+        ide_open_file(i)
+        t = cycles()
+        for _ in 0..5 { ide_check() }
+        perf_note("bricks.bn compiled and proven", t, folios[sh].len, 5)
+        if folios[old].open { show_sheet(old) }
+    }
+    plug_bench()
+    damage(0, 0, W, H)
+}

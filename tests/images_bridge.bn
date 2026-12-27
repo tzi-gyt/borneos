@@ -1,0 +1,23 @@
+import "inflate.bn"
+import "../os/img.bn"
+const BODY = 3145728
+var source: [3145728]u8 = zero
+fn out32(v: u32) {
+    var t: Text = zero
+    for i in 0..4 { text_push(mut t, v >> (i * 8) & 255) }
+    write(t)
+}
+fn main() {
+    var n = 0
+    while n < source.len {
+        let g = read_input(mut source[n..source.len])
+        if g == 0 { break }
+        n = clamp(n + g)
+    }
+    if n > source.len { return }
+    let p = if source[0] == 0x89 { png_open(source[0..n], 900) } else { jpeg_open(source[0..n], 900) }
+    out32(if p.ok { 1 } else { 0 })
+    out32(p.pw)
+    out32(p.ph)
+    for i in 0..p.pw * p.ph { out32(pixels[p.at + i] else 0) }
+}

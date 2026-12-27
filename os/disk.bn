@@ -1,0 +1,96 @@
+// BorneOS: ATA disk. Direct memory access (the controller copies, the processor waits), otherwise port by port.
+var dma_port: 0..0xFFF0 = 0                // 0: no direct access
+var prd: [4]u64 = zero                     // pieces of memory to transfer: address, size, end
+
+trusted fn pci_function(place: 0..256, reg: 0..256) -> u32 {       // device on 5 bits, function on 3
+    port_out32(0xCF8, 0x80000000 | place << 8 | reg)
+    return port_in32(0xCFC)
+}
+trusted fn disk_setup() {
+    for p in 0..256 {
+        if pci_function(p, 8) >> 16 != 0x0101 { continue }         // IDE controller
+        let bar = pci_function(p, 0x20)
+        if bar & 1 == 0 or bar & 0xFFF0 == 0 or bar > 0xFFE0 { continue }
+        let command = pci_function(p, 4)
+        port_out32(0xCFC, command & 0xFFFF | 5)                    // ports, and direct access
+        dma_port = clamp(bar & 0xFFF0)
+        return
+    }
+}
+trusted fn ata_wait(mask: u8, want: u8) -> bool {
+    for _ in 0..1000000 {
+        let s = port_in8(0x1F7)
+        if s & 0x80 == 0 and s & mask == want { return true }
+        if s & 0x81 == 1 { return false }
+    }
+    return false
+}
+// End of a write: a disk may take seconds to confirm, then says whether it failed.
+trusted fn ata_done() -> bool {
+    for _ in 0..30 { if ata_wait(0, 0) { return port_in8(0x1F7) & 0x21 == 0 } }
+    return false
+}
+trusted(disk) fn ata_start(lba: 0..=0xFFFFFFF, command: u8, sectors: 1..=128) -> bool {
+    if not ata_wait(0, 0) { return false }
+    port_out8(0x1F6, 0xE0 | lba >> 24)
+    port_out8(0x1F2, sectors)
+    port_out8(0x1F3, lba & 255)
+    port_out8(0x1F4, lba >> 8 & 255)
+    port_out8(0x1F5, lba >> 16 & 255)
+    port_out8(0x1F7, command)
+    return true
+}
+// Transfer by the controller. False: not possible or failed, and the disk is put back to rest.
+trusted(disk) fn disk_dma(lba: 0..=0xFFFFFFF, at: 0..0x100000000, sectors: 1..=128, write_: bool) -> bool {
+    if dma_port == 0 or at & 1 != 0 or at + sectors * 512 > 0xFFFFFFFF { return false }
+    let size = sectors * 512
+    let room = 0x10000 - (at & 0xFFFF)     // a piece may not cross a 64 KiB boundary
+    if size <= room { prd[0] = at | (size & 0xFFFF) << 32 | 1 << 63 } else {
+        prd[0] = at | room << 32
+        prd[1] = at + room | (size - room) << 32 | 1 << 63
+    }
+    let way: u8 = if write_ { 0 } else { 8 }
+    port_out32(dma_port + 4, addr_of(prd) & 0xFFFFFFFF)
+    port_out8(dma_port, way)
+    port_out8(dma_port + 2, 6)             // clears error and interrupt
+    if not ata_start(lba, if write_ { 0xCA } else { 0xC8 }, sectors) { return false }
+    port_out8(dma_port, way | 1)
+    var state: u8 = 0
+    for _ in 0..2000000 {
+        state = port_in8(dma_port + 2)
+        if state & 6 != 0 { break }
+    }
+    port_out8(dma_port, way)
+    let ok = ata_done()
+    port_out8(dma_port + 2, 6)
+    return ok and state & 6 == 4
+}
+// Reads or writes consecutive sectors in a single command. The size is a multiple of 512, 64 KiB at most.
+trusted(disk) fn disk_read(lba: 0..=0xFFFFFFF, mut out: []u8) -> bool {
+    let n = out.len / 512
+    if n == 0 { return true }
+    if n > 128 { return false }
+    if disk_dma(lba, clamp(addr_of(out)), n, false) { return true }
+    if not ata_start(lba, 0x20, n) { return false }
+    for i in 0..n {
+        if not ata_wait(8, 8) { return false }
+        asm("mov rdi, $0\nmov rcx, 256\nmov rdx, 0x1F0\nrep insw", wrap(addr_of(out) + i * 512, u64))
+    }
+    return true
+}
+trusted(disk) fn disk_write(lba: 0..=0xFFFFFFF, data: []u8) -> bool {
+    let n = data.len / 512
+    if n == 0 { return true }
+    if n > 128 { return false }
+    if disk_dma(lba, clamp(addr_of(data)), n, true) { return true }
+    if not ata_start(lba, 0x30, n) { return false }
+    for i in 0..n {
+        if not ata_wait(8, 8) { return false }
+        asm("mov rsi, $0\nmov rcx, 256\nmov rdx, 0x1F0\nrep outsw", wrap(addr_of(data) + i * 512, u64))
+    }
+    return ata_done()
+}
+trusted(disk) fn disk_flush() -> bool {    // everything written so far is on the disk
+    port_out8(0x1F7, 0xE7)
+    return ata_done()
+}

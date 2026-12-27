@@ -1,0 +1,100 @@
+// Building blocks of BorneOS measured on a real processor. Input: blocks of `operation, size (4 bytes), data`.
+import "x509.bn"
+import "inflate.bn"
+import "../os/img.bn"
+import "../os/webfonts.bn"
+import "../os/url.bn"
+import "../os/html.bn"
+import "../os/css.bn"
+import "../os/layout.bn"
+const BODY = 3145728
+var source: [4194304]u8 = zero
+var target: [8388608]u8 = zero
+var work: [16384]secret u8 = zero
+fn fill_up(want: nat) -> bool {
+    var n = 0
+    while n < want and want <= source.len {
+        let g = read_input(mut source[n..want])
+        if g == 0 { return false }
+        n = clamp(n + g)
+    }
+    return n == want
+}
+fn once(op: u8, n: 0..=4194304) -> u64 {
+    let s = min(n, source.len)
+    pixel_n = 0
+    match op {
+        1 => return zlib_open(source[0..s], mut target) else 0
+        2 => return if png_open(source[0..s], 2000).ok { 1 } else { 0 }
+        3 => return if jpeg_open(source[0..s], 2000).ok { 1 } else { 0 }
+        4 => {
+            var o: [64]u8 = zero
+            digest(Hash.S256, source[0..s], "", mut o)
+            return o[0]
+        }
+        5 => {
+            var o: [64]u8 = zero
+            digest(Hash.S512, source[0..s], "", mut o)
+            return o[0]
+        }
+        6 => {
+            var key: Key32 = zero
+            var nonce: [12]secret u8 = zero
+            var tag: [16]secret u8 = zero
+            for _ in 0..64 { aead_seal(key, nonce, "", mut work, mut tag) }
+            return reveal(tag[0])
+        }
+        7 => {
+            var key: Key32 = zero
+            var out: Key32 = zero
+            var base: [32]u8 = zero
+            for i in 0..32 { key[i] = 77 }
+            base[0] = 9
+            for _ in 0..20 { x25519(key, base, mut out) }
+            return reveal(out[0])
+        }
+        8 => {                             // ECDSA P-256: x, y, digest, r, s
+            var ok = 0
+            for _ in 0..20 { if ecdsa256(source[0..32], source[32..64], source[64..96], source[96..128], source[128..160]) { ok = clamp(ok + 1) } }
+            return ok
+        }
+        9 => {                             // RSA 2048 PKCS1: modulus, digest, signature
+            var dig: [64]u8 = zero
+            var ok = 0
+            for i in 0..32 { dig[i] = source[256 + i] }
+            for _ in 0..20 { if rsa_pkcs1(source[0..256], 65537, Hash.S256, dig, source[288..544]) { ok = clamp(ok + 1) } }
+            return ok
+        }
+        10 => {
+            html_clear()
+            html_parse(source[0..s], false)
+            return node_n
+        }
+        11 => {
+            css_parse(1086)
+            style_page()
+            layout_page(1086)
+            return item_n
+        }
+        else => return 0
+    }
+}
+fn main() {
+    html_setup()
+    while fill_up(5) {
+        let op = source[0]
+        let want: nat = source[1] | source[2] << 8 | source[3] << 16 | source[4] << 24
+        if want > source.len { return }
+        if not fill_up(want) { return }
+        var best: nat = 0x7FFFFFFFFFFFFFFF
+        var r: u64 = 0
+        let t0 = clock_ns()
+        for k in 0..2000 {
+            let t = clock_ns()
+            r = once(op, clamp(want))
+            best = min(best, max(clock_ns() - t, 0))
+            if clock_ns() - t0 > 700000000 { break }
+        }
+        print("{op} {best} {r}")
+    }
+}

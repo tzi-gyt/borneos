@@ -1,0 +1,449 @@
+// BorneOS: Ethernet, ARP, IPv4, DHCP and TCP (client). No open port, no answer to ping,
+// no fragment accepted: the machine is silent as long as it asks for nothing. Not a single "trusted" line.
+type Ip = u32
+const SOCKS = 6
+const RXB = 262144
+const TXB = 8192
+
+var frame: [2048]u8 = zero
+var send_frame: [1514]u8 = zero
+var my_ip: Ip = 0
+var my_mask: Ip = 0
+var gateway: Ip = 0
+var gate_mac: [6]u8 = zero
+var gate_known: bool = false
+var next_arp: u64 = 0
+var next_dhcp: u64 = 0
+var dhcp_xid: u32 = 0
+var dhcp_offer: Ip = 0
+var dhcp_server: Ip = 0
+var ip_id: u16 = 0
+var dropped: u64 = 0                       // unsolicited packets, ignored
+
+fn be16(b: []u8, at: nat) -> u16 { return (b[at] else 0) << 8 | (b[at + 1] else 0) }
+fn be32(b: []u8, at: nat) -> u32 { return be16(b, at) << 16 | be16(b, clamp(at + 2)) }
+fn w8(at: 0..1514, v: u8) { send_frame[at] = v }
+fn w16(at: 0..1513, v: u16) {
+    send_frame[at] = v >> 8
+    send_frame[at + 1] = v & 255
+}
+fn w32(at: 0..1511, v: u32) {
+    w16(at, v >> 16)
+    w16(at + 2, v & 0xFFFF)
+}
+fn sum16(b: []u8, start: u32) -> u32 {
+    var s: u64 = start                     // eight bytes at a time; the carries are folded at the end
+    var i: nat = 0
+    while i + 8 <= b.len {
+        s = wrap(s + (b[i] << 24 | b[i + 1] << 16 | b[i + 2] << 8 | b[i + 3]) + (b[i + 4] << 24 | b[i + 5] << 16 | b[i + 6] << 8 | b[i + 7]))
+        i += 8
+    }
+    for k in i..b.len { s = wrap(s + (if k % 2 == 0 { b[k] << 8 } else { b[k] })) }
+    return (s & 0xFFFF) + (s >> 16 & 0xFFFF) + (s >> 32 & 0xFFFF) + (s >> 48)
+}
+fn fold(s: u32) -> u16 {
+    let a = (s & 0xFFFF) + (s >> 16)
+    let b = (a & 0xFFFF) + (a >> 16)
+    return 0xFFFF - min(b, 0xFFFF)
+}
+fn link_header(to: [6]u8, kind: u16) {
+    for i in 0..6 {
+        send_frame[i] = to[i]
+        send_frame[6 + i] = mac[i]
+    }
+    w16(12, kind)
+}
+// ---------------------------------------------------------------- ARP
+fn arp_send(op: 1..=2, to_mac: [6]u8, to_ip: Ip) {
+    let all: [6]u8 = [255 repeat 6]
+    link_header(if op == 1 { all } else { to_mac }, 0x0806)
+    w32(14, 0x00010800)
+    w16(18, 0x0604)
+    w16(20, op)
+    for i in 0..6 {
+        send_frame[22 + i] = mac[i]
+        send_frame[32 + i] = if op == 1 { 0 } else { to_mac[i] }
+    }
+    w32(28, my_ip)
+    w32(38, to_ip)
+    nic_send(send_frame[0..42])
+}
+fn arp_receive(n: 0..=2048) {
+    if n < 42 or my_ip == 0 { return }
+    let from = be32(frame, 28)
+    var from_mac: [6]u8 = zero
+    for i in 0..6 { from_mac[i] = frame[22 + i] }
+    if be16(frame, 20) == 2 and from == gateway and not gate_known {     // only the expected answer
+        gate_mac = from_mac
+        gate_known = true
+    }
+    if be16(frame, 20) == 1 and be32(frame, 38) == my_ip { arp_send(2, from_mac, from) }
+}
+// ---------------------------------------------------------------- IPv4
+fn ip_header(to: Ip, proto: u8, size: 0..=1480) {
+    ip_id = wrap(random_u32())                         // random identifier: reveals no counter
+    w16(14, 0x4500)
+    w16(16, size + 20)
+    w16(18, ip_id)
+    w16(20, 0x4000)
+    w8(22, 64)
+    w8(23, proto)
+    w16(24, 0)
+    w32(26, my_ip)
+    w32(30, to)
+    w16(24, fold(sum16(send_frame[14..34], 0)))
+}
+fn pseudo(a: Ip, b: Ip, proto: u8, size: u16) -> u32 {
+    return wrap((a >> 16) + (a & 0xFFFF) + (b >> 16) + (b & 0xFFFF) + proto + size)
+}
+fn send_ip(n: 0..=1514) {                  // an extension may hold the packet back
+    if plug_packet(send_frame[0..n], false) { return }
+    nic_send(send_frame[0..n])
+}
+// ---------------------------------------------------------------- DHCP
+fn dhcp_send(request: bool) {
+    let all: [6]u8 = [255 repeat 6]
+    for i in 0..1514 { send_frame[i] = 0 }
+    link_header(all, 0x0800)
+    w16(34, 68)
+    w16(36, 67)
+    w32(42, 0x01010600)
+    w32(46, dhcp_xid)
+    w16(52, 0x8000)
+    for i in 0..6 { send_frame[70 + i] = mac[i] }
+    w32(278, 0x63825363)
+    w16(282, 0x3501)
+    w8(284, if request { 3 } else { 1 })
+    var at: 285..=300 = 285
+    if request {
+        w16(285, 0x3204)
+        w32(287, dhcp_offer)
+        w16(291, 0x3604)
+        w32(293, dhcp_server)
+        at = 297
+    }
+    w32(at, 0x37020103)                                // mask and gateway; never the network's DNS
+    w8(at + 4, 255)
+    let size = 300
+    w16(38, size)
+    let keep = my_ip
+    my_ip = 0
+    ip_header(0xFFFFFFFF, 17, size)
+    my_ip = keep
+    w16(40, 0)
+    w16(40, fold(sum16(send_frame[34..34 + size], pseudo(0, 0xFFFFFFFF, 17, size))))
+    send_ip(34 + size)
+}
+fn dhcp_receive(at: 34..=74, end: 0..=2048) {
+    let b = at + 8
+    if b + 240 > end or be32(frame, b + 4) != dhcp_xid or (frame[b]) != 2 or be32(frame, b + 236) != 0x63825363 { return }
+    let offered = be32(frame, b + 16)
+    var kind: u8 = 0
+    var mask: Ip = 0
+    var gate: Ip = 0
+    var server: Ip = 0
+    var lease: u32 = 3600
+    var p: nat = b + 240
+    while p + 1 < end {
+        let o = frame[p]
+        if o == 255 { break }
+        if o == 0 {
+            p += 1
+            continue
+        }
+        let l = frame[p + 1]
+        if p + 2 + l > end { return }
+        if o == 53 { kind = frame[p + 2] else 0 }
+        if o == 1 and l == 4 { mask = be32(frame, p + 2) }
+        if o == 3 and l >= 4 { gate = be32(frame, p + 2) }
+        if o == 54 and l == 4 { server = be32(frame, p + 2) }
+        if o == 51 and l == 4 { lease = be32(frame, p + 2) }
+        p += l + 2
+    }
+    if kind == 2 and dhcp_offer == 0 {
+        dhcp_offer = offered
+        dhcp_server = server
+        dhcp_send(true)
+        next_dhcp = clamp(ticks + 300)
+    }
+    if kind == 5 and dhcp_offer != 0 and offered == dhcp_offer {
+        my_ip = offered
+        my_mask = mask
+        if gate != gateway { gate_known = false }
+        gateway = gate
+        dhcp_offer = 0
+        next_dhcp = clamp(ticks + max(clamp(lease, 0..=1000000), 120) * 50)       // at half the lease
+        next_arp = 0
+        print("network: address {my_ip >> 24}.{my_ip >> 16 & 255}.{my_ip >> 8 & 255}.{my_ip & 255}")
+    }
+}
+
+// ================================================================ TCP
+enum Tcp { Free, Syn, Open, PeerClosed, Closing, Dead }
+struct Sock {
+    state: Tcp
+    ip: Ip
+    port: u16
+    local: u16
+    una: u32
+    nxt: u32
+    rcv: u32
+    window: u32
+    scale: 0..=14
+    tx: [TXB]u8
+    tx_len: 0..=TXB
+    rx: [RXB]u8
+    rx_at: 0..RXB
+    rx_len: 0..=RXB
+    ack_due: bool
+    told: u32
+    timer: u64
+    tries: 0..=20
+}
+var socks: [SOCKS]Sock = zero
+
+fn seq_after(a: u32, b: u32) -> bool {
+    let d: i32 = wrap(a - b)
+    return d > 0
+}
+fn free_space(i: 0..SOCKS) -> 0..=RXB { return RXB - socks[i].rx_len }
+
+fn segment(i: 0..SOCKS, flags: u8, seq: u32, from: 0..=TXB, count: 0..=1400) {
+    if not gate_known { return }
+    let ip = socks[i].ip
+    let syn = flags & 2 != 0
+    let head = if syn { 28 } else { 20 }
+    link_header(gate_mac, 0x0800)
+    w16(34, socks[i].local)
+    w16(36, socks[i].port)
+    w32(38, seq)
+    w32(42, if flags & 16 != 0 { socks[i].rcv } else { 0 })
+    w8(46, head * 4)
+    w8(47, flags)
+    let room = free_space(i)
+    w16(48, if syn { 65535 } else { clamp(room / 4) })
+    w32(50, 0)
+    if syn {
+        w32(54, 0x020405B4)
+        w32(58, 0x01030302)                            // window multiplied by 4
+    }
+    let base = 34 + head
+    for k in 0..count { send_frame[base + k] = socks[i].tx[from + k] else 0 }
+    ip_header(ip, 6, head + count)
+    w16(50, fold(sum16(send_frame[34..base + count], pseudo(my_ip, ip, 6, head + count))))
+    send_ip(base + count)
+    socks[i].ack_due = false
+    socks[i].told = clamp(room)
+}
+fn tcp_open(ip: Ip, port: u16) -> ?0..SOCKS {
+    for i in 0..SOCKS {
+        if socks[i].state == Tcp.Free {
+            let a = random_u32()
+            socks[i].ip = ip
+            socks[i].port = port
+            socks[i].local = 49152 + (random_u32() & 16383)
+            socks[i].una = a
+            socks[i].nxt = wrap(a + 1)
+            socks[i].rcv = 0
+            socks[i].tx_len = 0
+            socks[i].rx_at = 0
+            socks[i].rx_len = 0
+            socks[i].scale = 0
+            socks[i].window = 1400
+            socks[i].tries = 0
+            socks[i].timer = clamp(ticks + 100)
+            socks[i].state = Tcp.Syn
+            segment(i, 2, a, 0, 0)
+            return i
+        }
+    }
+    return none
+}
+fn tcp_ready(i: 0..SOCKS) -> bool { return socks[i].state == Tcp.Open }
+fn tcp_dead(i: 0..SOCKS) -> bool { return socks[i].state == Tcp.Dead or socks[i].state == Tcp.Free }
+fn tcp_space(i: 0..SOCKS) -> 0..=TXB { return TXB - socks[i].tx_len }
+
+// Appends bytes to send (the caller checked the room with tcp_space).
+fn tcp_write(i: 0..SOCKS, data: []u8) {
+    let old = socks[i].tx_len
+    let n = min(data.len, TXB - old)
+    for k in 0..n { if old + k < TXB { socks[i].tx[old + k] = data[k] } }
+    socks[i].tx_len = clamp(old + n)
+    tcp_push(i)
+}
+fn tcp_push(i: 0..SOCKS) {
+    if socks[i].state != Tcp.Open and socks[i].state != Tcp.PeerClosed { return }
+    var guard: 0..=8 = 0
+    while guard < 8 {
+        guard += 1
+        let sent: u32 = wrap(socks[i].nxt - socks[i].una)
+        if sent > socks[i].tx_len or sent > TXB { return }
+        let left = socks[i].tx_len - sent
+        if left <= 0 or sent >= socks[i].window { return }
+        let n: 0..=1400 = clamp(min(left, socks[i].window - sent))
+        if sent == 0 { socks[i].timer = clamp(ticks + 40) }
+        segment(i, 0x18, socks[i].nxt, sent, n)
+        socks[i].nxt = wrap(socks[i].nxt + n)
+    }
+}
+// Reads up to out.len received bytes.
+fn tcp_read(i: 0..SOCKS, mut out: []u8) -> nat {
+    let n = min(socks[i].rx_len, out.len)
+    let at = socks[i].rx_at
+    let first = min(n, RXB - at)           // the ring: one or two strips
+    if at + first <= RXB and first <= out.len { _ = copy_into(mut out[0..first], socks[i].rx[at..at + first]) }
+    let rest = n - first
+    if rest > 0 and first + rest <= out.len and rest <= RXB { _ = copy_into(mut out[first..first + rest], socks[i].rx[0..rest]) }
+    socks[i].rx_at = (at + n) % RXB
+    socks[i].rx_len = clamp(socks[i].rx_len - n)
+    if free_space(i) > socks[i].told + 65536 { socks[i].ack_due = true }      // the window opened again
+    return n
+}
+fn tcp_close(i: 0..SOCKS) {
+    if socks[i].state == Tcp.Free { return }
+    if socks[i].state != Tcp.Dead and socks[i].state != Tcp.Syn { segment(i, 0x14, socks[i].nxt, 0, 0) }
+    socks[i].state = Tcp.Free
+    wipe(mut socks[i].rx)                              // no trace of the page left in memory
+    wipe(mut socks[i].tx)
+}
+fn tcp_receive(at: 34..=74, end: 0..=2048, from: Ip) {
+    let sp = be16(frame, at)
+    let dp = be16(frame, at + 2)
+    let seq = be32(frame, at + 4)
+    let ack = be32(frame, at + 8)
+    let off = (frame[at + 12]) >> 4
+    let flags = frame[at + 13]
+    let win = be16(frame, at + 14)
+    let data = at + off * 4
+    if off < 5 or data > end { return }
+    for i in 0..SOCKS {
+        let s = socks[i].state
+        if s == Tcp.Free or s == Tcp.Dead or socks[i].ip != from or socks[i].port != sp or socks[i].local != dp { continue }
+        if s == Tcp.Syn {
+            if flags & 0x12 != 0x12 or ack != socks[i].nxt {
+                if flags & 0x14 == 0x14 and ack == socks[i].nxt { socks[i].state = Tcp.Dead }
+                return
+            }
+            var p: nat = at + 20
+            while p + 1 < data {
+                let o = frame[p]
+                if o == 0 { break }
+                if o == 1 {
+                    p += 1
+                    continue
+                }
+                if o == 3 { socks[i].scale = clamp(frame[p + 2]) }
+                p += max(frame[p + 1], 2)
+            }
+            socks[i].rcv = wrap(seq + 1)
+            socks[i].una = ack
+            socks[i].window = clamp(win)
+            socks[i].state = Tcp.Open
+            segment(i, 16, socks[i].nxt, 0, 0)
+            return
+        }
+        if flags & 4 != 0 {                            // reset: only at the exact expected number
+            if seq == socks[i].rcv { socks[i].state = Tcp.Dead }
+            return
+        }
+        if flags & 2 != 0 or flags & 16 == 0 { return }
+        if seq_after(ack, socks[i].una) and not seq_after(ack, socks[i].nxt) {
+            let done: u32 = wrap(ack - socks[i].una)
+            if done <= socks[i].tx_len and done <= TXB {
+                let left = socks[i].tx_len - done
+                for k in 0..left { socks[i].tx[k] = socks[i].tx[done + k] else 0 }
+                socks[i].tx_len = clamp(left)
+                socks[i].una = ack
+                socks[i].tries = 0
+                socks[i].timer = clamp(ticks + 40)
+            }
+        }
+        socks[i].window = clamp(win << socks[i].scale)
+        let n = end - data
+        let fin = flags & 1 != 0
+        if n > 0 or fin {
+            socks[i].ack_due = true
+            if seq == socks[i].rcv and n <= free_space(i) {
+                let put_at = socks[i].rx_at + socks[i].rx_len
+                let p: 0..RXB = put_at % RXB
+                let first = min(n, RXB - p)
+                let rest = n - first
+                if data + first <= end and end <= 2048 and p + first <= RXB { _ = copy_into(mut socks[i].rx[p..p + first], frame[data..data + first]) }
+                if rest > 0 and data + first + rest <= 2048 and rest <= RXB { _ = copy_into(mut socks[i].rx[0..rest], frame[data + first..data + first + rest]) }
+                socks[i].rx_len = clamp(socks[i].rx_len + n)
+                socks[i].rcv = wrap(seq + n + (if fin { 1 } else { 0 }))
+                if fin { socks[i].state = Tcp.PeerClosed }
+            } else if seq != socks[i].rcv { segment(i, 16, socks[i].nxt, 0, 0) }       // gap: ask again right away
+        }
+        return
+    }
+    dropped = wrap(dropped + 1)
+}
+fn tcp_timers() {
+    for i in 0..SOCKS {
+        let s = socks[i].state
+        if s == Tcp.Syn and ticks > socks[i].timer {
+            if socks[i].tries >= 5 { socks[i].state = Tcp.Dead } else {
+                socks[i].tries += 1
+                socks[i].timer = clamp(ticks + 100 * socks[i].tries)
+                segment(i, 2, wrap(socks[i].nxt - 1), 0, 0)
+            }
+        }
+        if s == Tcp.Open or s == Tcp.PeerClosed {
+            if socks[i].tx_len > 0 and ticks > socks[i].timer {
+                if socks[i].tries >= 8 { socks[i].state = Tcp.Dead } else {      // nothing is acknowledged: start again
+                    socks[i].tries += 1
+                    socks[i].timer = clamp(ticks + 50 * socks[i].tries)
+                    socks[i].nxt = socks[i].una
+                    tcp_push(i)
+                }
+            }
+            if socks[i].ack_due { segment(i, 16, socks[i].nxt, 0, 0) }
+        }
+    }
+}
+
+// ================================================================ network loop
+fn net_setup() {
+    nic_setup()
+    rng_setup()
+    dhcp_xid = random_u32()
+}
+fn net_up() -> bool { return my_ip != 0 and gate_known }
+
+fn net_poll() {
+    if not nic_ok { return }
+    var budget: 0..=256 = 0
+    while budget < 256 {
+        budget += 1
+        let n = nic_receive(mut frame)
+        if n < 14 { break }
+        let kind = be16(frame, 12)
+        if kind == 0x0806 { arp_receive(n) }
+        if kind != 0x0800 or n < 34 { continue }
+        let ihl = (frame[14] & 15) * 4
+        let total = be16(frame, 16)
+        let end = 14 + total
+        if frame[14] >> 4 != 4 or ihl < 20 or total < ihl or end > n or be16(frame, 20) & 0x3FFF != 0 { continue }
+        if fold(sum16(frame[14..14 + ihl], 0)) != 0 { continue }
+        if end <= 2048 { if plug_packet(frame[0..end], true) { continue } }
+        let from = be32(frame, 26)
+        let to = be32(frame, 30)
+        let at = 14 + ihl
+        if frame[23] == 17 and end >= at + 8 and be16(frame, at + 2) == 68 and be16(frame, at) == 67 { dhcp_receive(at, end) } else if frame[23] == 6 and to == my_ip and end >= at + 20 {
+            if at <= end { if fold(sum16(frame[at..end], pseudo(from, to, 6, end - at))) == 0 { tcp_receive(at, end, from) } }
+        } else { dropped = wrap(dropped + 1) }
+    }
+    let now = ticks
+    if now >= next_dhcp {
+        next_dhcp = clamp(now + 200)
+        dhcp_offer = 0
+        dhcp_send(false)
+    }
+    if my_ip != 0 and not gate_known and now >= next_arp {
+        next_arp = clamp(now + 100)
+        let none_: [6]u8 = zero
+        arp_send(1, none_, gateway)
+    }
+    tcp_timers()
+}

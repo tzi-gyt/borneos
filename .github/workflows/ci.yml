@@ -1,0 +1,23 @@
+name: build
+on: [push, pull_request]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: borneos }
+      - uses: actions/checkout@v4
+        with: { repository: "${{ github.repository_owner }}/borne", path: borne }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: sudo apt-get update && sudo apt-get install -y clang lld llvm nasm fonts-inter fonts-dejavu python3-pil
+      - run: pip install pillow
+      - name: Build the image
+        working-directory: borneos/os
+        run: ./build.sh
+      - name: Reproducible build (same bytes from a fresh tree)
+        working-directory: borneos/os
+        run: |
+          sha256sum build/borneos.img
+          OUT=build2 ./build.sh
+          cmp build/borneos.img build2/borneos.img && echo "identical"

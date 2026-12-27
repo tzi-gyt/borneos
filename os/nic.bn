@@ -1,0 +1,101 @@
+// BorneOS: Intel e1000 network card (QEMU's default). The only network file that contains "trusted" code.
+const RXN = 128
+const TXN = 32
+var rx_ring: [2048]u8 = zero               // RXN descriptors of 16 bytes
+var tx_ring: [512]u8 = zero
+var rx_buf: [RXN][2048]u8 = zero
+var tx_buf: [TXN][2048]u8 = zero
+var rx_next: 0..RXN = 0
+var tx_next: 0..TXN = 0
+var mac: [6]u8 = zero
+var nic_ok: bool = false
+var net_in: u64 = 0                        // bytes received and sent, for the interface
+var net_out: u64 = 0
+
+trusted fn pci_read(dev: 0..32, reg: 0..256) -> u32 {
+    port_out32(0xCF8, 0x80000000 | dev << 11 | reg)
+    return port_in32(0xCFC)
+}
+trusted fn pci_write(dev: 0..32, reg: 0..256, v: u32) {
+    port_out32(0xCF8, 0x80000000 | dev << 11 | reg)
+    port_out32(0xCFC, v)
+}
+trusted fn reg_write(reg: 0..0x20000, v: u32) { mem_store32(wrap(nic_base + reg), v) }
+trusted fn reg_read(reg: 0..0x20000) -> u32 { return mem_load32(wrap(nic_base + reg)) }
+
+trusted fn nic_setup() {
+    for d in 0..32 {
+        let id = pci_read(d, 0)
+        if id != 0x100E8086 and id != 0x100F8086 and id != 0x10D38086 { continue }
+        pci_write(d, 4, pci_read(d, 4) | 6)                // memory and direct access
+        nic_base = pci_read(d, 0x10) & 0xFFFFFFF0
+        let line = pci_read(d, 0x3C) & 15
+        reg_write(0, 0x04000000)                           // reset
+        for _ in 0..100000 { _ = port_in8(0x80) }
+        reg_write(0xD8, 0xFFFFFFFF)
+        reg_write(0, reg_read(0) | 0x40)                   // link up
+        let lo = reg_read(0x5400)
+        let hi = reg_read(0x5404)
+        for i in 0..4 { mac[i] = lo >> (i * 8) & 255 }
+        mac[4] = hi & 255
+        mac[5] = hi >> 8 & 255
+        for i in 0..128 { reg_write(0x5200 + i * 4, 0) }
+        for i in 0..RXN {
+            mem_store64(addr_of(rx_ring) + i * 16, addr_of(rx_buf[i]))
+            mem_store64(addr_of(rx_ring) + i * 16 + 8, 0)
+        }
+        for i in 0..TXN {
+            mem_store64(addr_of(tx_ring) + i * 16, addr_of(tx_buf[i]))
+            mem_store64(addr_of(tx_ring) + i * 16 + 8, 0x100000000)
+        }
+        reg_write(0x2800, addr_of(rx_ring) & 0xFFFFFFFF)
+        reg_write(0x2804, 0)
+        reg_write(0x2808, 2048)
+        reg_write(0x2810, 0)
+        reg_write(0x2818, RXN - 1)
+        reg_write(0x100, 0x04008002)                       // reception: broadcast, 2 KiB, without CRC
+        reg_write(0x3800, addr_of(tx_ring) & 0xFFFFFFFF)
+        reg_write(0x3804, 0)
+        reg_write(0x3808, 512)
+        reg_write(0x3810, 0)
+        reg_write(0x3818, 0)
+        reg_write(0x400, 0x0104010A)
+        reg_write(0x410, 0x0060200A)
+        nic_vector = 32 + line
+        if line >= 8 { port_out8(0xA1, port_in8(0xA1) & wrap(~(1 << (line - 8)), u8)) } else { port_out8(0x21, port_in8(0x21) & wrap(~(1 << line), u8)) }
+        reg_write(0xD0, 0x84)                              // interrupt on reception
+        _ = reg_read(0xC0)
+        nic_ok = true
+        return
+    }
+}
+fn copy_bytes(mut dst: []u8, src: []u8) { for i in 0..min(dst.len, src.len) { dst[i] = src[i] } }
+
+// Copies a received frame into `frame`; returns its size, 0 if nothing arrived.
+trusted(net) fn nic_receive(mut frame: [2048]u8) -> 0..=2048 {
+    if not nic_ok { return 0 }
+    let d = addr_of(rx_ring) + rx_next * 16
+    if mem_load8(d + 12) & 1 == 0 { return 0 }
+    let n: 0..=2048 = clamp(mem_load16(d + 8))
+    let whole = mem_load8(d + 12) & 2 != 0 and mem_load8(d + 13) == 0
+    let src = addr_of(rx_buf[rx_next])
+    copy_bytes(mut frame[0..n], raw_slice(src, n))
+    mem_store64(d + 8, 0)
+    reg_write(0x2818, rx_next)
+    rx_next = (rx_next + 1) % RXN
+    net_in = wrap(net_in + n)
+    return if whole { n } else { 0 }
+}
+trusted(net) fn nic_send(frame: []u8) {
+    if not nic_ok or frame.len < 14 or frame.len > 1514 { return }
+    let d = addr_of(tx_ring) + tx_next * 16
+    for _ in 0..1000000 { if mem_load8(d + 12) & 1 != 0 { break } }
+    let n = max(frame.len, 60)
+    for i in 0..frame.len { tx_buf[tx_next][i] = frame[i] }
+    for i in frame.len..n { tx_buf[tx_next][i] = 0 }
+    asm("mfence")
+    mem_store64(d + 8, n | 0x0B000000)
+    tx_next = (tx_next + 1) % TXN
+    reg_write(0x3818, tx_next)
+    net_out = wrap(net_out + n)
+}

@@ -1,0 +1,283 @@
+// BorneOS: hardware. The only part of the system allowed to touch the machine (trusted).
+
+const INFO = 0x5000            // information left by the boot loader
+const RING = 256
+
+atomic var ticks: u64 = 0      // system clock, 100 Hz
+atomic var kbd_ring: [RING]u8 = zero
+atomic var kbd_head: 0..RING = 0
+atomic var mouse_ring: [RING]u8 = zero
+atomic var mouse_head: 0..RING = 0
+atomic var irq_count: u64 = 0
+atomic var nic_base: u64 = 0              // registers of the network card
+atomic var nic_vector: u64 = 0            // vector of its interrupt
+atomic var irq_noise: u64 = 0             // instants of the interrupts, for randomness
+
+var kbd_tail: 0..RING = 0
+var has_wheel: bool = false
+const WHEEL_KNOCK: [3]u8 = [200, 100, 80]
+var mouse_tail: 0..RING = 0
+var fb_addr: u64 = 0
+var fb_pitch: u32 = 0
+var mem_total: u64 = 0
+var kernel_end: u64 = 0
+
+// ---------------------------------------------------------------- serial log
+trusted fn serial_byte(c: u8) {
+    var tries: 0..=10000 = 0
+    while tries < 10000 and port_in8(0x3FD) & 0x20 == 0 { tries += 1 }
+    port_out8(0x3F8, c)
+}
+fn print_str(s: []u8) { for c in s { serial_byte(c) } }
+fn print_nat(v: u64) {
+    var t: Text = zero
+    text_nat(mut t, v)
+    print_str(t.buf[0..t.len])
+}
+fn print_int(v: i64) {
+    var t: Text = zero
+    text_int(mut t, v)
+    print_str(t.buf[0..t.len])
+}
+fn print_f64(v: f64) {
+    var t: Text = zero
+    text_f64(mut t, v)
+    print_str(t.buf[0..t.len])
+}
+fn print_bool(b: bool) { print_str(if b { "true" } else { "false" }) }
+fn print_end() { serial_byte('\n') }
+
+// ---------------------------------------------------------------- startup
+trusted fn read_info() {
+    fb_addr = mem_load64(INFO)
+    fb_pitch = mem_load32(INFO + 8)
+    mem_total = mem_load64(INFO + 24)
+    kernel_end = mem_load64(INFO + 88)
+}
+
+// 4 KiB pages over the first 32 MiB: code is execute-only, constants read-only,
+// data never executable, page 0 and stack guard absent.
+trusted fn protect_memory() {
+    let text_end = mem_load64(INFO + 72)
+    let ro_end = mem_load64(INFO + 80)
+    let guard = mem_load64(INFO + 96)
+    let tables: u64 = 0x50000                          // 16 page tables
+    let nx: u64 = 0x8000000000000000
+    for t in 0..16 {
+        for i in 0..512 {
+            let addr = (t * 512 + i) * 4096
+            var flags: u64 = nx | 3                    // present, writable, not executable
+            if addr >= 0x100000 {
+                if addr < text_end { flags = 1 } else if addr < ro_end { flags = nx | 1 }
+            }
+            if addr == 0 or addr == guard { flags = 0 }
+            mem_store64(tables + (t * 512 + i) * 8, addr | flags)
+        }
+        mem_store64(0x72000 + t * 8, tables + t * 4096 | 3)
+    }
+    for i in 16..2048 { mem_store64(0x72000 + i * 8, wrap(i * 0x200000 | 0x83 | nx)) }
+    // write-combining cache for the screen: PAT[1] = WC, then the PWT bit on the framebuffer pages
+    asm("mov ecx, 0x277\nrdmsr\nand eax, 0xFFFF00FF\nor eax, 0x00000100\nwrmsr")
+    let first = fb_addr >> 21
+    for i in first..first + 3 {
+        if i < 2048 { mem_store64(0x72000 + i * 8, wrap(i * 0x200000 | 0x8B | nx)) }
+    }
+    asm("mov cr3, $0", 0x70000)
+}
+
+trusted fn idt_setup() {
+    let isr = mem_load64(INFO + 64)
+    let idt: u64 = 0x60000
+    for v in 0..49 {
+        let h = mem_load64(wrap(isr + v * 8))
+        mem_store16(idt + v * 16, h & 0xFFFF)
+        mem_store16(idt + v * 16 + 2, 8)
+        mem_store16(idt + v * 16 + 4, 0x8E00)
+        mem_store16(idt + v * 16 + 6, h >> 16 & 0xFFFF)
+        mem_store32(idt + v * 16 + 8, h >> 32)
+        mem_store32(idt + v * 16 + 12, 0)
+    }
+    mem_store16(idt + 8 * 16 + 4, 0x8E01)              // double fault: emergency stack
+    mem_store16(idt + 48 * 16 + 4, 0xEE00)             // exit of unprivileged programs
+    mem_store16(0x4F00, 49 * 16 - 1)
+    mem_store64(0x4F02, idt)
+    asm("lidt [$0]", 0x4F00)
+}
+
+trusted fn irq_setup() {
+    port_out8(0x20, 0x11)                              // 8259 interrupt controllers
+    port_out8(0xA0, 0x11)
+    port_out8(0x21, 32)
+    port_out8(0xA1, 40)
+    port_out8(0x21, 4)
+    port_out8(0xA1, 2)
+    port_out8(0x21, 1)
+    port_out8(0xA1, 1)
+    port_out8(0x21, 0xF8)                              // clock, keyboard, cascade
+    port_out8(0xA1, 0xEF)                              // mouse
+    port_out8(0x43, 0x36)                              // timer at 100 Hz
+    port_out8(0x40, 11932 & 255)
+    port_out8(0x40, 11932 >> 8)
+}
+
+trusted fn ps2_wait_write() {
+    for _ in 0..100000 { if port_in8(0x64) & 2 == 0 { return } }
+}
+trusted fn ps2_wait_read() {
+    for _ in 0..100000 { if port_in8(0x64) & 1 != 0 { return } }
+}
+trusted fn mouse_command(c: u8) {
+    ps2_wait_write()
+    port_out8(0x64, 0xD4)
+    ps2_wait_write()
+    port_out8(0x60, c)
+    ps2_wait_read()
+    _ = port_in8(0x60)
+}
+trusted fn ps2_setup() {
+    ps2_wait_write()
+    port_out8(0x64, 0xA8)
+    ps2_wait_write()
+    port_out8(0x64, 0x20)
+    ps2_wait_read()
+    let cfg = port_in8(0x60)
+    ps2_wait_write()
+    port_out8(0x64, 0x60)
+    ps2_wait_write()
+    port_out8(0x60, (cfg | 3) & 0xDF)
+    mouse_command(0xF6)
+    for rate in WHEEL_KNOCK {                          // agreed sequence that turns the wheel on
+        mouse_command(0xF3)
+        mouse_command(rate)
+    }
+    mouse_command(0xF2)
+    ps2_wait_read()
+    has_wheel = port_in8(0x60) == 3
+    mouse_command(0xF4)
+}
+
+trusted fn machine_setup() {
+    port_out8(0x3F9, 0)
+    port_out8(0x3FB, 3)
+    port_out8(0x3FC, 3)
+    read_info()
+    protect_memory()
+    idt_setup()
+    irq_setup()
+    ps2_setup()
+    asm("sti")
+}
+
+trusted fn idle() { asm("sti\nhlt") }
+trusted fn cycles() -> u64 { return asm_get("rdtsc\nshl rdx, 32\nor rax, rdx\nmov $0, rax") }
+
+trusted(power) fn power_off() {
+    port_out16(0x604, 0x2000)
+    port_out16(0xB004, 0x2000)
+}
+trusted(power) fn reboot() {
+    ps2_wait_write()
+    port_out8(0x64, 0xFE)
+}
+// Writes on purpose into the read-only kernel code: the processor must refuse.
+trusted fn forbidden_write() { mem_store32(0x100000, 0) }
+
+// ---------------------------------------------------------------- interrupts
+export interrupt trusted fn irq_entry(vec: u64, err: u64, rip: u64, line: u64) within 8 {
+    if vec < 32 { crash(vec, err, rip, line) }
+    _ = fetch_add(irq_count, 1)
+    irq_noise = wrap(irq_noise * 6364136223846793005 + cycles())
+    if vec == nic_vector and nic_base != 0 { _ = mem_load32(wrap(nic_base + 0xC0)) }
+    match vec {
+        32 => ticks = wrap(ticks + 1)
+        33 => {
+            let h = kbd_head
+            kbd_ring[h] = port_in8(0x60)
+            kbd_head = (h + 1) % RING
+        }
+        44 => {
+            let h = mouse_head
+            mouse_ring[h] = port_in8(0x60)
+            mouse_head = (h + 1) % RING
+        }
+        else => { }
+    }
+    if vec >= 40 { port_out8(0xA0, 0x20) }
+    port_out8(0x20, 0x20)
+}
+
+fn next_scancode() -> ?u8 {
+    if kbd_tail == kbd_head { return none }
+    let c = kbd_ring[kbd_tail]
+    kbd_tail = (kbd_tail + 1) % RING
+    return c
+}
+fn next_mouse_byte() -> ?u8 {
+    if mouse_tail == mouse_head { return none }
+    let c = mouse_ring[mouse_tail]
+    mouse_tail = (mouse_tail + 1) % RING
+    return c
+}
+
+// ---------------------------------------------------------------- panic screen (no shared state)
+trusted fn panic_text(col: u32, row: u32, s: []u8) {
+    let base = mem_load64(INFO)
+    let pitch = mem_load32(INFO + 8)
+    var i = 0
+    var column: u32 = 0
+    while i < s.len {
+        let d = decode(s, i)
+        let g = d.glyph
+        i += d.size
+        column = clamp(column + 1)
+        for y in 0..MONO_H {
+            for x in 0..MONO_W {
+                let a = F_MONO[GLYPHS + (g * MONO_H + y) * MONO_W + x]
+                if a > 90 { mem_store32(wrap(base + (row * 20 + 80 + y) * pitch + (col * 9 + 80 + column * 9 + x) * 4), 0xFFF4F1EA) }
+            }
+        }
+    }
+}
+trusted fn crash(vec: u64, err: u64, rip: u64, line: u64) -> never {
+    let base = mem_load64(INFO)
+    let pitch = mem_load32(INFO + 8)
+    for y in 0..720 { for x in 0..1280 { mem_store32(wrap(base + y * pitch + x * 4), 0xFF7A1F16) } }
+    panic_text(0, 0, "BorneOS stopped to protect your data")
+    let what = match vec {
+        0 => "division by zero"
+        6 => "invalid instruction (false proof under --verify)"
+        8 => "stack exhausted"
+        13 => "general protection"
+        14 => "forbidden memory access, blocked by the processor"
+        else => "exception"
+    }
+    panic_text(0, 2, what)
+    var t: Text = zero
+    format(mut t, "vector {vec}   error {err}   code address 0x")
+    text_hex(mut t, rip, 8)
+    if vec == 6 { format(mut t, "   source line {line & 0xFFFFF}") }
+    panic_text(0, 4, t.buf[0..t.len])
+    panic_text(0, 6, "Restart the machine to continue.")
+    print("CRASH {t}")
+    while true { asm("cli\nhlt") }
+}
+
+// ---------------------------------------------------------------- real-time clock
+struct Date { year: 0..10000, month: 1..=12, day: 1..=31, hour: 0..24, min: 0..60, sec: 0..60 }
+
+trusted fn cmos(r: u8) -> 0..=99 {
+    port_out8(0x70, r)
+    let v = port_in8(0x71)
+    return clamp((v >> 4) * 10 + (v & 15))             // DCB
+}
+fn read_date() -> Date {
+    return Date(year: 2000 + cmos(9), month: clamp(cmos(8)), day: clamp(cmos(7)), hour: clamp(cmos(4)), min: clamp(cmos(2)), sec: clamp(cmos(0)))
+}
+
+// ---------------------------------------------------------------- copy to the screen
+fn copy_pixels(mut dst: []u32, src: []u32) {
+    for i in 0..min(dst.len, src.len) { dst[i] = src[i] }
+}
+trusted(screen) fn screen_row(y: 0..720, x: 0..=1280, src: []u32) {
+    copy_pixels(mut raw_slice(wrap(fb_addr + y * fb_pitch + x * 4), src.len), src)
+}

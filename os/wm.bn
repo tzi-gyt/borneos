@@ -1,0 +1,250 @@
+// BorneOS: window manager
+const APPS = 12
+const BAR = 30                             // height of the top bar
+const TITLE = 34                           // height of a window title
+const DOCK_W = 799
+const DOCK_H = 66
+
+enum App { Term, Files, Edit, Monitor, Torus, Snake, Paint, Calc, About, Web, Ide, Plugs }
+const ALL: [APPS]App = [App.Term, App.Files, App.Edit, App.Monitor, App.Torus, App.Snake, App.Paint, App.Calc, App.About, App.Web, App.Ide, App.Plugs]
+const TITLES: [APPS]str = ["Terminal", "Files", "Editor", "Monitor", "3D Torus", "Snake", "Paint", "Calculator", "About", "Browser", "Studio", "Extensions"]
+const RESIZABLE: [APPS]bool = [true, true, true, true, false, false, false, false, false, true, true, true]
+
+struct Win { open: bool, x: -2000..=2000, y: 0..=720, w: 200..=1280, h: 120..=720 }
+var wins: [APPS]Win = [
+    Win(open: false, x: 70, y: 70, w: 700, h: 430),
+    Win(open: false, x: 120, y: 110, w: 520, h: 380),
+    Win(open: false, x: 520, y: 80, w: 660, h: 500),
+    Win(open: false, x: 640, y: 90, w: 560, h: 430),
+    Win(open: false, x: 420, y: 130, w: 420, h: 374),
+    Win(open: false, x: 380, y: 100, w: 500, h: 450),
+    Win(open: false, x: 330, y: 80, w: 620, h: 494),
+    Win(open: false, x: 860, y: 120, w: 280, h: 400),
+    Win(open: false, x: 400, y: 170, w: 480, h: 340),
+    Win(open: false, x: 90, y: 38, w: 1100, h: 598),
+    Win(open: false, x: 20, y: 36, w: 1240, h: 602),
+    Win(open: false, x: 250, y: 80, w: 780, h: 460)]
+var order: [APPS]0..APPS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]      // back to front
+var app_cycles: [APPS]u64 = zero           // processor time per application
+
+enum Drag { None, Move, Resize }
+var drag: Drag = Drag.None
+var drag_dx: i32 = 0
+var drag_dy: i32 = 0
+
+fn front() -> ?0..APPS {
+    for k in reversed 0..APPS {
+        let a = order[k]
+        if wins[a].open { return a }
+    }
+    return none
+}
+fn damage_win(a: 0..APPS) {
+    let w = wins[a]
+    damage(w.x - 22, w.y - 16, w.w + 44, w.h + 46)
+}
+// Asks to redraw the content only.
+fn refresh(a: App) {
+    let w = wins[a.index]
+    if w.open { damage(w.x, w.y + TITLE, w.w, w.h - TITLE) }
+}
+fn raise_win(a: 0..APPS) {
+    if let f = front() { damage_win(f) }
+    var found = false
+    for k in 0..APPS {
+        if order[k] == a { found = true }
+        if found and k + 1 < APPS { order[k] = order[k + 1] }
+    }
+    order[APPS - 1] = a
+    damage_win(a)
+    damage(0, 0, W, BAR)
+}
+fn open_app(a: App) {
+    if a == App.Web { web_open() }
+    if a == App.Ide { ide_open() }
+    if a == App.Plugs { plug_scan_due = true }
+    wins[a.index].open = true
+    raise_win(a.index)
+    damage_dock()
+    plug_arrange()
+}
+fn close_app(a: 0..APPS) {
+    if a == App.Web.index { web_forget() }         // closing the browser erases everything
+    if a == App.Ide.index {
+        ide_stop()
+        if full_screen { toggle_full() }
+    }
+    damage_win(a)
+    wins[a].open = false
+    if let f = front() { damage_win(f) }
+    damage(0, 0, W, BAR)
+    damage_dock()
+    plug_arrange()
+}
+fn damage_dock() { damage((W - DOCK_W) / 2 - 4, H - DOCK_H - 30, DOCK_W + 8, DOCK_H + 24) }
+
+// Window under the point (x, y)
+fn win_at(x: i32, y: i32) -> ?0..APPS {
+    for k in reversed 0..APPS {
+        let w = wins[order[k]]
+        if w.open and x >= w.x and x < w.x + w.w and y >= w.y and y < w.y + w.h { return order[k] }
+    }
+    return none
+}
+fn dock_at(x: i32, y: i32) -> ?0..APPS {
+    let x0 = (W - DOCK_W) / 2 + 10
+    let y0 = H - DOCK_H - 12
+    if y < y0 or y >= y0 + DOCK_H or x < x0 or dock_hidden() { return none }
+    return fit((x - x0) / 65) else none
+}
+
+// ---------------------------------------------------------------- icons (vector)
+fn icon(a: App, x: 0..W, y: 0..H) {
+    let base = match a {
+        App.Term => NIGHT
+        App.Files => AMBER
+        App.Edit => PAPER
+        App.Monitor => TEAL
+        App.Torus => PLUM
+        App.Snake => 0xFF5B8C3E
+        App.Paint => WHITE
+        App.Calc => 0xFF3B4A52
+        App.About => BRICK
+        App.Web => SKY
+        App.Ide => 0xFF16323A
+        App.Plugs => 0xFF4B5F8A
+    }
+    round_rect(x, y, 48, 48, 12, base, 255, false)
+    let fx = f32(x)
+    let fy = f32(y)
+    match a {
+        App.Term => {
+            stroke(fx + 13.0, fy + 16.0, fx + 21.0, fy + 24.0, 3.0, AMBER)
+            stroke(fx + 21.0, fy + 24.0, fx + 13.0, fy + 32.0, 3.0, AMBER)
+            stroke(fx + 25.0, fy + 33.0, fx + 35.0, fy + 33.0, 3.0, PAPER)
+        }
+        App.Files => {
+            round_rect(x + 10, y + 13, 14, 10, 3, 0xFFB87416, 255, false)
+            round_rect(x + 10, y + 17, 28, 19, 3, PAPER, 255, false)
+        }
+        App.Edit => {
+            for k in 0..3 { stroke(fx + 12.0, fy + 15.0 + f32(k) * 8.0, fx + 30.0 - f32(k) * 5.0, fy + 15.0 + f32(k) * 8.0, 2.4, 0xFFB9B2A4) }
+            stroke(fx + 25.0, fy + 34.0, fx + 36.0, fy + 21.0, 4.5, BRICK)
+        }
+        App.Monitor => {
+            stroke(fx + 10.0, fy + 27.0, fx + 17.0, fy + 27.0, 3.0, PAPER)
+            stroke(fx + 17.0, fy + 27.0, fx + 22.0, fy + 14.0, 3.0, PAPER)
+            stroke(fx + 22.0, fy + 14.0, fx + 28.0, fy + 35.0, 3.0, PAPER)
+            stroke(fx + 28.0, fy + 35.0, fx + 32.0, fy + 27.0, 3.0, PAPER)
+            stroke(fx + 32.0, fy + 27.0, fx + 38.0, fy + 27.0, 3.0, PAPER)
+        }
+        App.Torus => {
+            disc(x + 24, y + 24, 14, 0xFFE9C6DF)
+            disc(x + 24, y + 24, 6, PLUM)
+        }
+        App.Snake => {
+            stroke(fx + 13.0, fy + 33.0, fx + 24.0, fy + 33.0, 6.0, 0xFFDDF0C8)
+            stroke(fx + 24.0, fy + 33.0, fx + 24.0, fy + 21.0, 6.0, 0xFFDDF0C8)
+            stroke(fx + 24.0, fy + 21.0, fx + 33.0, fy + 21.0, 6.0, 0xFFDDF0C8)
+            disc(x + 34, y + 33, 3, BRICK)
+        }
+        App.Paint => {
+            disc(x + 18, y + 19, 6, BRICK)
+            disc(x + 31, y + 18, 6, AMBER)
+            disc(x + 19, y + 32, 6, TEAL)
+            disc(x + 32, y + 31, 6, SKY)
+        }
+        App.Calc => {
+            round_rect(x + 12, y + 10, 24, 9, 2, 0xFFCFE3D8, 255, false)
+            for j in 0..3 { for i in 0..3 { round_rect(x + 12 + i * 9, y + 23 + j * 6, 6, 4, 1, if i == 2 { AMBER } else { PAPER }, 255, false) } }
+        }
+        App.About => logo(x + 24, y + 24, 1.0, PAPER)
+        App.Ide => {
+            stroke(fx + 17.0, fy + 14.0, fx + 9.0, fy + 24.0, 3.0, AMBER)
+            stroke(fx + 9.0, fy + 24.0, fx + 17.0, fy + 34.0, 3.0, AMBER)
+            stroke(fx + 31.0, fy + 14.0, fx + 39.0, fy + 24.0, 3.0, AMBER)
+            stroke(fx + 39.0, fy + 24.0, fx + 31.0, fy + 34.0, 3.0, AMBER)
+            stroke(fx + 27.0, fy + 13.0, fx + 21.0, fy + 35.0, 2.6, PAPER)
+        }
+        App.Plugs => {                     // two pieces that fit together
+            round_rect(x + 9, y + 16, 14, 18, 3, PAPER, 255, false)
+            disc(x + 24, y + 25, 4, PAPER)
+            round_rect(x + 26, y + 16, 13, 18, 3, AMBER, 255, false)
+            disc(x + 26, y + 25, 5, 0xFF4B5F8A)
+            disc(x + 25, y + 25, 3, PAPER)
+        }
+        App.Web => {
+            disc(x + 24, y + 24, 15, PAPER)
+            disc(x + 24, y + 24, 13, SKY)
+            stroke(fx + 10.0, fy + 24.0, fx + 38.0, fy + 24.0, 2.0, PAPER)
+            stroke(fx + 24.0, fy + 10.0, fx + 24.0, fy + 38.0, 2.0, PAPER)
+            stroke(fx + 24.0, fy + 10.5, fx + 17.0, fy + 24.0, 1.8, PAPER)
+            stroke(fx + 17.0, fy + 24.0, fx + 24.0, fy + 37.5, 1.8, PAPER)
+            stroke(fx + 24.0, fy + 10.5, fx + 31.0, fy + 24.0, 1.8, PAPER)
+            stroke(fx + 31.0, fy + 24.0, fx + 24.0, fy + 37.5, 1.8, PAPER)
+        }
+    }
+}
+// Logo: the letter B between two bounds.
+fn logo(cx: i32, cy: i32, k: f32, c: u32) {
+    let x = f32(cx)
+    let y = f32(cy)
+    stroke(x - 13.0 * k, y - 13.0 * k, x - 13.0 * k, y + 13.0 * k, 3.4 * k, c)
+    stroke(x + 13.0 * k, y - 13.0 * k, x + 13.0 * k, y + 13.0 * k, 3.4 * k, c)
+    stroke(x - 5.0 * k, y, x + 5.0 * k, y, 3.4 * k, c)
+    disc(clamp(int(x - 5.0 * k)), cy, clamp(int(4.0 * k)), c)
+    disc(clamp(int(x + 5.0 * k)), cy, clamp(int(4.0 * k)), c)
+}
+
+// ---------------------------------------------------------------- window decoration
+fn draw_frame(a: 0..APPS, active: bool) {
+    let w = wins[a]
+    shadow(w.x, w.y, w.w, w.h)
+    round_rect(w.x, w.y, w.w, w.h, 10, PAPER, 255, false)
+    round_rect(w.x, w.y, w.w, TITLE, 10, if active { SAND } else { 0xFFECE7DD }, 255, true)
+    fill_rect(w.x, w.y + TITLE - 1, w.w, 1, LINE)
+    if a == App.Web.index and web_title.len > 0 {      // title chosen by the site: never outside its box
+        let old = set_clip(w.x + 40, w.y, w.w - 80, TITLE)
+        let tw = text_width(Font.Bold, web_title.buf[0..web_title.len])
+        text(Font.Bold, clamp(w.x + max((w.w - tw) / 2, 40)), w.y + 8, web_title.buf[0..web_title.len], if active { INK } else { MUTED })
+        clip = old
+    } else { text_center(Font.Bold, w.x, w.y + 8, w.w, TITLES[a], if active { INK } else { MUTED }) }
+    let bx = w.x + 20
+    let by = w.y + 17
+    disc(bx, by, 7, if active { BRICK } else { 0xFFC9C2B4 })
+    if active {
+        let fx = f32(bx) + 0.5
+        let fy = f32(by) + 0.5
+        stroke(fx - 2.5, fy - 2.5, fx + 2.5, fy + 2.5, 1.4, PAPER)
+        stroke(fx + 2.5, fy - 2.5, fx - 2.5, fy + 2.5, 1.4, PAPER)
+    }
+}
+fn draw_grip(a: 0..APPS) {
+    let w = wins[a]
+    if RESIZABLE[a] {
+        let x = f32(w.x + w.w)
+        let y = f32(w.y + w.h)
+        stroke(x - 11.0, y - 5.0, x - 5.0, y - 11.0, 1.4, MUTED)
+        stroke(x - 7.0, y - 5.0, x - 5.0, y - 7.0, 1.4, MUTED)
+    }
+}
+fn dock_hidden() -> bool { return full_screen and ide_front() }
+fn draw_dock() {
+    if dock_hidden() { return }
+    let x = (W - DOCK_W) / 2
+    let y = H - DOCK_H - 12
+    round_rect(x, y, DOCK_W, DOCK_H, 18, 0xFFF4F1EA, 60, false)
+    for a in ALL {
+        let ix = x + 16 + a.index * 65
+        icon(a, ix, y + 6)
+        if wins[a.index].open { disc(ix + 24, y + 60, 2, AMBER) }
+    }
+}
+// Plain button; also serves as a clickable area.
+fn button(x: i32, y: i32, w: i32, h: i32, s: str, bg: u32, fg: u32) {
+    round_rect(x, y, w, h, 7, bg, 255, false)
+    text_center(Font.Ui, x, clamp(y + (h - UI_H) / 2), w, s, fg)
+}
+fn inside(px: i32, py: i32, x: i32, y: i32, w: i32, h: i32) -> bool {
+    return px >= x and px < x + w and py >= y and py < y + h
+}

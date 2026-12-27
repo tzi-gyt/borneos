@@ -1,0 +1,38 @@
+// Test bench of the page engine, outside BorneOS: reads documents preceded by their size (4 bytes).
+import "../os/webfonts.bn"
+import "../os/url.bn"
+import "../os/html.bn"
+import "../os/css.bn"
+import "../os/layout.bn"
+
+const DOCMAX = 4194304
+var source: [DOCMAX]u8 = zero
+fn fill_up(want: nat) -> bool {
+    var n = 0
+    while n < want and want <= DOCMAX {
+        let g = read_input(mut source[n..want])
+        if g == 0 { return false }
+        n = clamp(n + g)
+    }
+    return n == want
+}
+fn main() {
+    html_setup()
+    while fill_up(4) {
+        let want: nat = source[0] | source[1] << 8 | source[2] << 16
+        if want > DOCMAX { return }
+        if not fill_up(want) { return }
+        let t0 = clock_ns()
+        html_clear()
+        html_parse(source[0..want], want % 7 == 0)
+        let t1 = clock_ns()
+        let widths: [3]100..=2000 = [1086, 320, 137]
+        for w in widths {
+            css_parse(w)
+            style_page()
+            layout_page(w)
+        }
+        let t2 = clock_ns()
+        print("{node_n} {item_n} {page_h} {(t1 - t0) / 1000} {(t2 - t1) / 1000}")
+    }
+}

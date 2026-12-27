@@ -1,0 +1,118 @@
+// The file system on a simulated disk that loses power. Input: records of `operation, file, size (2 bytes), fill byte`,
+// preceded by the number of sectors the disk still writes before the cut (4 bytes) and by a byte: bit 0, it writes the
+// newest pending sectors first; bit 1, the cut may come during the very first start.
+// After the operations the machine restarts, and prints what it finds: name, size, first and last byte, `mixed` if they differ inside.
+import "inflate.bn"
+import "../os/fs.bn"
+const DISK_SECTORS = 2048
+var platter: [DISK_SECTORS][512]u8 = zero  // what survives a power cut
+var cache: [64]Pending = zero              // written, not flushed yet
+var cache_n: 0..=64 = 0
+var budget: u32 = 0xFFFFFFFF
+var newest_first: bool = false
+var failing: bool = false
+struct Pending { sector: 0..DISK_SECTORS, data: [512]u8 }
+
+fn fold_hash(h: u64, v: u64) -> u64 { return wrap((h ^ v) * 0x100000001B3, u64) }
+fn plug_file(i: 0..FILES, erase: bool, n: 0..=FSIZE) -> bool { return erase and i > 40 and n > FSIZE }
+fn file_gone(i: 0..FILES) { if i > 40 { print("never") } }
+fn announce(a: str, name: []u8, b: str, c: []u8) { if name.len > 100 { print("{a}{b}{c}") } }
+var plug_scan_due: bool = false
+
+fn settle(p: Pending) {
+    if budget == 0 { return }
+    budget -= 1
+    platter[p.sector] = p.data
+}
+fn disk_flush() -> bool {
+    for k in 0..cache_n { settle(cache[if newest_first { cache_n - 1 - k } else { k }]) }
+    cache_n = 0
+    return budget > 0 and not failing
+}
+fn disk_write(lba: 0..=0xFFFFFFF, data: []u8) -> bool {
+    if failing { return false }
+    for s in 0..data.len / 512 {
+        if cache_n == 64 { _ = disk_flush() }
+        var p: Pending = zero
+        p.sector = clamp(lba + s - FS_LBA)
+        for i in 0..512 { p.data[i] = data[s * 512 + i] else 0 }
+        cache[min(cache_n, 63)] = p
+        cache_n = clamp(cache_n + 1)
+    }
+    return true
+}
+fn disk_read(lba: 0..=0xFFFFFFF, mut out: []u8) -> bool {
+    for i in 0..out.len {
+        let s: 0..DISK_SECTORS = clamp(lba + i / 512 - FS_LBA)
+        out[i] = platter[s][i % 512]
+        for k in 0..cache_n { if cache[k].sector == s { out[i] = cache[k].data[i % 512] } }
+    }
+    return true
+}
+fn restart() {
+    cache_n = 0
+    budget = 0xFFFFFFFF
+    failing = false
+    files = zero
+    disk_ok = false
+    fs_init()
+}
+fn report() {
+    print("disk {disk_ok}")
+    for i in 0..FILES {
+        let f = files[i]
+        if not f.used { continue }
+        if let n = fs_read(i) {
+            if has_dot_bn(f) or n == 0 { continue }
+            var same_ = true
+            for c in io_buf[0..n] { if c != io_buf[0] { same_ = false } }
+            print("{f.name[0..f.name_len]} {n} {io_buf[0]} {if same_ { \"whole\" } else { \"mixed\" }}")
+        } else { print("{f.name[0..f.name_len]} unreadable") }
+    }
+}
+fn has_dot_bn(f: FileInfo) -> bool { return f.name_len > 3 and f.name[f.name_len - 1] == 'n' or f.name[0] == 'w' or f.name[0] == 's' }
+fn main() {
+    var input_: [4096]u8 = zero
+    var n = 0
+    while n < input_.len {
+        let g = read_input(mut input_[n..input_.len])
+        if g == 0 { break }
+        n = clamp(n + g)
+    }
+    if n < 5 { return }
+    let cut: u32 = input_[0] | input_[1] << 8 | input_[2] << 16 | wrap(input_[3] << 24, u32)
+    newest_first = input_[4] & 1 == 1
+    budget = 0xFFFFFFFF
+    if input_[4] & 2 == 2 { budget = cut }
+    fs_init()
+    if input_[4] & 2 == 0 { budget = cut }
+    var at = 5
+    while at + 5 <= n {
+        let op = input_[at] else 0
+        let who = input_[at + 1] else 0
+        let size: 0..=FSIZE = clamp((input_[at + 2] else 0) | (input_[at + 3] else 0) << 8)
+        let fill = input_[at + 4] else 0
+        at += 5
+        var name: Text = zero
+        format(mut name, "file{who}")
+        match op {
+            'w' => {
+                let i = fs_create(name.buf[0..name.len]) else continue
+                for k in 0..size { io_buf[k] = fill }
+                print("{if fs_write(i, size) { \"written\" } else { \"refused\" }}")
+            }
+            'd' => { if let i = fs_find(name.buf[0..name.len]) { print("{if fs_delete(i) { \"deleted\" } else { \"refused\" }}") } }
+            'f' => failing = fill == 1
+            'x' => {                       // a byte rots in slot `who`
+                let rotten: 0..DISK_SECTORS = clamp(slot_lba(min(who, FILE_SLOTS - 1)) - FS_LBA)
+                platter[rotten][0] = platter[rotten][0] ^ 255
+            }
+            'z' => platter[who][0] = 'Z'   // a directory sector is damaged
+            else => { }
+        }
+    }
+    print("sectors {cut - budget}")
+    print("--- restart")
+    restart()
+    report()
+}

@@ -1,0 +1,682 @@
+// BorneOS: HTTPS client and encrypted DNS. Not a single "trusted" line.
+// What is never sent: cookies, previous page, language, machine model, any identifier.
+const FETCHES = 6                          // 0: reserved for encrypted DNS
+const BODY = 3145728
+const PLAIN = 6291456
+
+enum Fs { Idle, Resolve, Connect, Secure, Head, Body, Done, Failed }
+enum Why { None, NoNetwork, NoDns, NoName, NoConnection, NotSecure, TooManyRedirects, BadAnswer, TooBig, Timeout, BadAddress, PrivateAddress, Extension }
+enum Kind { Html, Css, Png, Jpeg, Text, Other }
+
+struct Fetch {
+    state: Fs
+    why: Why
+    url: Url
+    sock: 0..=SOCKS
+    reused: bool
+    status: u16
+    kind: Kind
+    latin1: bool
+    gzip: bool
+    chunked: bool
+    keep: bool
+    length: i64                            // -1: unknown
+    head: [16384]u8
+    head_len: 0..=16384
+    body: [BODY]u8
+    body_len: 0..=BODY
+    chunk_left: u32
+    chunk_step: 0..=4
+    redirects: 0..=10
+    seen: u64
+    started: u64
+    secured: u64
+    post: [512]u8
+    post_len: 0..=512
+    tls_error: TlsError
+    cleared: bool                          // extensions let this address through
+    trust: Trust
+}
+var fetches: [FETCHES]Fetch = zero
+var tls: [SOCKS]Tls = zero
+struct Owner { host: [256]u8, host_len: 0..=253, busy: bool, open: bool, idle: u64 }
+var owners: [SOCKS]Owner = zero
+var plain: [PLAIN]u8 = zero                // decompressed body, shared
+
+// Counters shown to the user
+var cookies_refused: u32 = 0
+var requests_sent: u32 = 0
+var wall_offset: i64 = 0                   // unix time at startup
+
+fn wall_time() -> i64 { return clamp(wall_offset + ticks / 100) }
+
+// ================================================================ encrypted DNS: never a question in the clear, even on failure
+// 0: Quad9 (Swiss foundation, no logs) through DNS over TLS, port 853, RFC 7858.
+// 1: Cloudflare through DNS over HTTPS, port 443, RFC 8484; only if the user chooses it.
+var dns_service: 0..2 = 0
+var dns_turn: 0..2 = 0                     // each service has two addresses
+var dns_tries: 0..=3 = 0
+var dns_down: bool = false                 // the last attempt failed without an answer from the service
+const DNS_ADDR: [2][2]u32 = [[0x09090909, 0x95707070], [0x01010101, 0x01000001]]
+struct Name { host: [256]u8, len: 0..=253, ip: u32, until: u64, state: 0..=3 }     // 0 free, 1 in progress, 2 known, 3 failed
+var names: [64]Name = zero
+var asking: 0..=64 = 64
+
+fn dns_find(h: []u8) -> 0..=64 {
+    for i in 0..64 { if names[i].state != 0 and names[i].len == h.len { if bytes_equal(names[i].host[0..names[i].len], h) { return i } } }
+    return 64
+}
+fn dns_want(h: []u8) -> 0..=64 {
+    let k = dns_find(h)
+    if k < 64 {
+        if names[k].state == 1 or names[k].until > ticks { return k }
+        names[k].state = 0
+    }
+    var pick: 0..64 = 0
+    for i in 0..64 { if names[i].state == 0 or names[i].until < names[pick].until and names[pick].state != 0 { pick = i } }
+    if h.len > 253 or pick == asking { return 64 }
+    for i in 0..h.len { names[pick].host[i] = h[i] }
+    names[pick].len = h.len
+    names[pick].state = 1
+    names[pick].until = clamp(ticks + 1500)
+    return pick
+}
+fn dns_poll() {
+    if asking < 64 {
+        let s = fetches[0].state
+        if s == Fs.Done {
+            dns_down = false
+            dns_answer(asking)
+            fetches[0].state = Fs.Idle
+            asking = 64
+        } else if s == Fs.Failed {
+            dns_turn = 1 - dns_turn
+            if dns_tries < 2 {                         // other address of the same service
+                dns_tries += 1
+                dns_query(asking)
+                return
+            }
+            dns_down = true
+            names[asking].state = 3
+            names[asking].until = clamp(ticks + 100)
+            fetches[0].state = Fs.Idle
+            asking = 64
+        }
+        return
+    }
+    if fetches[0].state != Fs.Idle { return }
+    for i in 0..64 {
+        if names[i].state == 1 and asking == 64 {
+            asking = i
+            dns_tries = 0
+            dns_query(i)
+        }
+    }
+}
+fn post_byte(c: u8) {
+    if fetches[0].post_len < 512 {
+        fetches[0].post[fetches[0].post_len] = c
+        fetches[0].post_len += 1
+    }
+}
+fn dns_query(i: 0..64) {
+    fetch_clear(0)
+    for c in "\0\0\x01\0\0\x01\0\0\0\0\0\x01" { post_byte(c) }      // identifier 0, recursion, one option
+    var at = 0
+    let n = names[i].len
+    while at < n {
+        var e: nat = at
+        while e < n and e < 256 and names[i].host[e] != '.' { e += 1 }
+        let l = e - at
+        if l < 1 or l > 63 { break }
+        post_byte(l)
+        for k in at..e { post_byte(names[i].host[k]) }
+        at = e + 1
+    }
+    for c in "\0\0\x01\0\x01" { post_byte(c) }
+    // padding option (RFC 8467): every question is 128 or 256 bytes long
+    let used = fetches[0].post_len + 15
+    let pad = (128 - used % 128) % 128
+    for c in "\0\0\x29\x10\0\0\0\0\0" { post_byte(c) }
+    post_byte(pad >> 8)
+    post_byte(pad + 4 & 255)
+    post_byte(0)
+    post_byte(12)
+    post_byte(0)
+    post_byte(pad & 255)
+    for _ in 0..pad { post_byte(0) }
+    var none_: Url = zero
+    var u: Url = zero
+    _ = url_resolve(none_, if dns_service == 0 { "https://dns.quad9.net/" } else { "https://cloudflare-dns.com/dns-query" }, mut u)
+    fetches[0].url = u
+    fetches[0].state = Fs.Connect
+}
+fn dns_skip(b: []u8, start: nat, end: nat) -> nat {
+    var at = start
+    for _ in 0..128 {
+        let l = b[at] else return end
+        if l >= 0xC0 { return clamp(at + 2) }
+        at = clamp(at + 1 + l)
+        if l == 0 or at >= end { return at }
+    }
+    return end
+}
+fn private_ip(ip: u32) -> bool from ip {
+    let a = ip >> 24
+    let b = ip >> 16 & 255
+    return a == 0 or a == 10 or a == 127 or a >= 224 or a == 172 and 16 <= b < 32 or a == 192 and b == 168 or a == 169 and b == 254 or a == 100 and 64 <= b < 128
+}
+fn dns_answer(i: 0..64) {
+    let end = fetches[0].body_len
+    names[i].state = 3
+    names[i].until = clamp(ticks + 300)
+    if fetches[0].status != 200 or end < 12 { return }
+    let count = be16(fetches[0].body, 6)
+    var at = dns_skip(fetches[0].body, 12, end)
+    at = clamp(at + 4)
+    for _ in 0..min(count, 32) {
+        at = dns_skip(fetches[0].body, at, end)
+        if at + 10 > end { return }
+        let kind = be16(fetches[0].body, at)
+        let ttl = be32(fetches[0].body, at + 4)
+        let size = be16(fetches[0].body, at + 8)
+        at += 10
+        if kind == 1 and size == 4 and at + 4 <= end {
+            names[i].ip = be32(fetches[0].body, at)
+            names[i].until = clamp(ticks + min(max(ttl, 60), 86400) * 100)
+            names[i].state = 2
+            return
+        }
+        at = clamp(at + size)
+    }
+}
+
+// ================================================================ requests
+fn fetch_clear(f: 0..FETCHES) {
+    if fetches[f].sock < SOCKS and fetches[f].state != Fs.Idle and fetches[f].state != Fs.Done and fetches[f].state != Fs.Failed { drop_conn(fetches[f].sock) }
+    fetches[f].state = Fs.Idle
+    fetches[f].why = Why.None
+    fetches[f].sock = SOCKS
+    fetches[f].reused = false
+    fetches[f].status = 0
+    fetches[f].head_len = 0
+    fetches[f].body_len = 0
+    fetches[f].redirects = 0
+    fetches[f].post_len = 0
+    fetches[f].seen = ticks
+    fetches[f].started = ticks
+    fetches[f].secured = 0
+    fetches[f].tls_error = TlsError.None
+    fetches[f].trust = Trust.Ok
+}
+fn fetch_start(f: 1..FETCHES, u: Url) {
+    fetch_clear(f)
+    fetches[f].url = u
+    fetches[f].cleared = false
+    fetches[f].state = Fs.Resolve
+}
+fn fetch_fail(f: 0..FETCHES, w: Why) {
+    let s = fetches[f].sock
+    if s < SOCKS { drop_conn(s) }
+    fetches[f].sock = SOCKS
+    fetches[f].state = Fs.Failed
+    fetches[f].why = w
+}
+fn drop_conn(s: 0..SOCKS) {
+    tls_close(mut tls[s])
+    if tls[s].out_len > 0 and tcp_ready(s) { tcp_write(s, tls[s].out[0..tls[s].out_len]) }
+    tcp_close(s)
+    tls_wipe(mut tls[s])
+    wipe(mut owners[s])
+}
+fn find_conn(f: 0..FETCHES) -> bool {
+    let h = fetches[f].url.host_len
+    for s in 0..SOCKS {
+        if owners[s].open and not owners[s].busy and owners[s].host_len == h and tls[s].stage == Stage.Open and tcp_ready(s) {
+            if bytes_equal(owners[s].host[0..owners[s].host_len], fetches[f].url.host[0..h]) {
+                owners[s].busy = true
+                fetches[f].sock = s
+                fetches[f].reused = true
+                return true
+            }
+        }
+    }
+    return false
+}
+fn count_conns(f: 0..FETCHES) -> 0..=SOCKS {
+    var n: 0..=SOCKS = 0
+    for s in 0..SOCKS { if owners[s].open { if bytes_equal(owners[s].host[0..owners[s].host_len], fetches[f].url.host[0..fetches[f].url.host_len]) { n = clamp(n + 1) } } }
+    return n
+}
+fn connect(f: 0..FETCHES, ip: u32) {
+    if find_conn(f) {
+        send_request(f)
+        return
+    }
+    if f != 0 and count_conns(f) >= 3 { return }
+    let s = tcp_open(ip, if f == 0 and dns_service == 0 { 853 } else { 443 }) else {
+        for k in 0..SOCKS { if owners[k].open and not owners[k].busy {       // takes back an idle connection
+            drop_conn(k)
+            return
+        } }
+        return
+    }
+    let h = fetches[f].url.host_len
+    owners[s].host = fetches[f].url.host
+    owners[s].host_len = h
+    owners[s].open = true
+    owners[s].busy = true
+    fetches[f].sock = s
+    fetches[f].reused = false
+    fetches[f].seen = ticks
+    fetches[f].state = Fs.Secure
+    tls_wipe(mut tls[s])
+}
+fn say_tls(s: 0..SOCKS, d: []u8) {
+    var at = 0
+    while at < d.len {
+        let end = min(at + 1000, d.len)
+        if not tls_send(mut tls[s], d[at..end]) {
+            flush_tls(s)
+            if not tls_send(mut tls[s], d[at..end]) { return }
+        }
+        at = end
+    }
+}
+fn flush_tls(s: 0..SOCKS) {
+    let n = tls[s].out_len
+    if n > 0 and tcp_space(s) >= n {
+        tcp_write(s, tls[s].out[0..n])
+        tls[s].out_len = 0
+    }
+}
+var ask: [4096]u8 = zero
+var ask_len: 0..=4096 = 0
+fn ask_add(s: []u8) { for c in s { if ask_len < 4096 {
+    ask[ask_len] = c
+    ask_len += 1
+} } }
+fn lay_text(mut out: [4096]u8, at: 0..=4096, s: []u8) -> 0..=4096 {
+    var n = at
+    for c in s { if n < 4096 {
+        out[n] = c
+        n += 1
+    } }
+    return n
+}
+// Everything a site receives from us. `from u` is proven: these bytes depend only on the requested address,
+// not on past visits, settings or the machine. They are the same for every BorneOS user.
+fn page_request(u: Url, mut out: [4096]u8) -> 0..=4096 from u {
+    var n = lay_text(mut out, 0, "GET ")
+    n = lay_text(mut out, n, u.path[0..u.path_len])
+    n = lay_text(mut out, n, " HTTP/1.1\r\nHost: ")
+    n = lay_text(mut out, n, u.host[0..u.host_len])
+    return lay_text(mut out, n, "\r\nUser-Agent: Mozilla/5.0 (compatible; Borne/0.1)\r\nAccept: text/html,text/css,image/png,image/jpeg,text/plain;q=0.8,*/*;q=0.1\r\nAccept-Encoding: gzip\r\nSec-GPC: 1\r\n\r\n")
+}
+fn send_request(f: 0..FETCHES) {
+    let s = fetches[f].sock
+    if s >= SOCKS { return }
+    ask_len = 0
+    if f == 0 and dns_service == 0 {                   // DNS over TLS: size, then question
+        var two_: [2]u8 = zero
+        two_[0] = clamp(fetches[0].post_len / 256)
+        two_[1] = fetches[0].post_len & 255
+        ask_add(two_)
+        ask_add(fetches[0].post[0..fetches[0].post_len])
+        say_tls(s, ask[0..ask_len])
+        flush_tls(s)
+        fetches[0].state = Fs.Head
+        fetches[0].head_len = 0
+        fetches[0].body_len = 0
+        fetches[0].seen = ticks
+        return
+    }
+    if f != 0 {
+        ask_len = page_request(fetches[f].url, mut ask)
+        requests_sent = clamp(requests_sent + 1)
+    } else {
+        ask_add("POST ")
+        ask_add(fetches[f].url.path[0..fetches[f].url.path_len])
+        ask_add(" HTTP/1.1\r\nHost: ")
+        ask_add(fetches[f].url.host[0..fetches[f].url.host_len])
+        var t: Text = zero
+        format(mut t, "\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\nContent-Length: {fetches[0].post_len}\r\n\r\n")
+        ask_add(t.buf[0..t.len])
+        ask_add(fetches[0].post[0..fetches[0].post_len])
+    }
+    say_tls(s, ask[0..ask_len])
+    flush_tls(s)
+    fetches[f].state = Fs.Head
+    fetches[f].head_len = 0
+    fetches[f].body_len = 0
+    fetches[f].seen = ticks
+}
+
+// ---------------------------------------------------------------- response
+fn header_is(line: []u8, name: []u8) -> bool {
+    if line.len <= name.len { return false }
+    return line[name.len] == ':' and same_text(line[0..name.len], name)
+}
+fn parse_head(f: 0..FETCHES) {
+    let n = fetches[f].head_len
+    fetches[f].length = -1
+    fetches[f].chunked = false
+    fetches[f].gzip = false
+    fetches[f].keep = true
+    fetches[f].latin1 = false
+    fetches[f].kind = Kind.Html
+    fetches[f].chunk_step = 0
+    fetches[f].chunk_left = 0
+    if n < 12 or not starts_with(fetches[f].head[0..n], "HTTP/1.") {
+        fetch_fail(f, Why.BadAnswer)
+        return
+    }
+    fetches[f].status = clamp(parse_int(fetches[f].head[9..12]) else 0)
+    var at: nat = 0
+    var line_no = 0
+    while at < n {
+        var e: nat = at
+        while e < n and e < 16384 and fetches[f].head[e] != '\r' { e += 1 }
+        if line_no > 0 and e > at { header_line(f, at, clamp(e)) }
+        line_no = clamp(line_no + 1)
+        at = clamp(e + 2)
+    }
+}
+fn value_at(l: []u8) -> nat {
+    var i = 0
+    while i < l.len and l[i] != ':' { i += 1 }
+    i += 1
+    while i < l.len and l[i] == ' ' { i += 1 }
+    return i
+}
+fn header_line(f: 0..FETCHES, at: nat, end: 0..=16384) {
+    if at >= end { return }
+    let h = fetches[f].head
+    use_header(f, h[at..end])
+}
+fn use_header(f: 0..FETCHES, l: []u8) {
+    if header_is(l, "content-length") {
+        let v = value_at(l)
+        if v <= l.len { fetches[f].length = parse_int(l[v..l.len]) else -1 }
+    }
+    if header_is(l, "transfer-encoding") and contains(l, "chunked") { fetches[f].chunked = true }
+    if header_is(l, "content-encoding") and contains(l, "gzip") { fetches[f].gzip = true }
+    if header_is(l, "connection") and contains(l, "close") { fetches[f].keep = false }
+    if header_is(l, "set-cookie") { cookies_refused = clamp(cookies_refused + 1) }
+    if header_is(l, "content-type") {
+        fetches[f].kind = if contains(l, "html") { Kind.Html } else if contains(l, "text/css") { Kind.Css } else if contains(l, "image/png") { Kind.Png } else if contains(l, "image/jp") { Kind.Jpeg } else if contains(l, "text/") or contains(l, "json") or contains(l, "javascript") { Kind.Text } else { Kind.Other }
+        fetches[f].latin1 = contains(l, "8859-1") or contains(l, "windows-1252")
+    }
+    if header_is(l, "location") and 300 <= fetches[f].status < 400 {
+        let v = value_at(l)
+        if v > l.len { return }
+        var u: Url = zero
+        let base = fetches[f].url
+        if url_resolve(base, l[v..l.len], mut u) and not u.local {
+            fetches[f].url = u
+            fetches[f].redirects = clamp(fetches[f].redirects + 1)
+        } else { fetches[f].redirects = 10 }
+    }
+}
+fn body_byte(f: 0..FETCHES, c: u8) -> bool {
+    if fetches[f].body_len >= BODY { return false }
+    fetches[f].body[fetches[f].body_len] = c
+    fetches[f].body_len += 1
+    return true
+}
+// Plain data coming from TLS
+fn dns_feed(d: []u8) {                                 // DNS over TLS: size on 2 bytes, then answer
+    for c in d {
+        if fetches[0].state != Fs.Head { return }
+        let n = fetches[0].head_len
+        if n < 2 {
+            fetches[0].head[n] = c
+            fetches[0].head_len += 1
+        } else { _ = body_byte(0, c) }
+        if fetches[0].head_len == 2 and fetches[0].body_len == fetches[0].head[0] * 256 + fetches[0].head[1] {
+            fetches[0].status = 200
+            fetches[0].keep = true
+            fetches[0].length = fetches[0].body_len
+            finish(0)
+        }
+    }
+}
+fn http_feed(f: 0..FETCHES, d: []u8) {
+    if f == 0 and dns_service == 0 {
+        dns_feed(d)
+        return
+    }
+    for c in d {
+        if fetches[f].state == Fs.Head {
+            if fetches[f].head_len >= 16384 {
+                fetch_fail(f, Why.BadAnswer)
+                return
+            }
+            fetches[f].head[fetches[f].head_len] = c
+            fetches[f].head_len += 1
+            let n = fetches[f].head_len
+            if c == '\n' and n >= 4 {
+                if fetches[f].head[n - 2] == '\r' and fetches[f].head[n - 3] == '\n' and fetches[f].head[n - 4] == '\r' {
+                    parse_head(f)
+                    if fetches[f].state != Fs.Head { return }
+                    if fetches[f].status < 200 {       // interim response
+                        fetches[f].head_len = 0
+                        continue
+                    }
+                    fetches[f].state = Fs.Body
+                    if fetches[f].length > BODY {
+                        fetch_fail(f, Why.TooBig)
+                        return
+                    }
+                    if fetches[f].length == 0 or fetches[f].status == 204 or fetches[f].status == 304 { finish(f) }
+                }
+            }
+        } else if fetches[f].state == Fs.Body {
+            if fetches[f].chunked {
+                chunk_byte(f, c)
+            } else {
+                if not body_byte(f, c) {
+                    fetch_fail(f, Why.TooBig)
+                    return
+                }
+                if fetches[f].length >= 0 and fetches[f].body_len >= fetches[f].length { finish(f) }
+            }
+        } else { return }
+    }
+}
+fn chunk_byte(f: 0..FETCHES, c: u8) {
+    match fetches[f].chunk_step {
+        0 => {                                         // size in hexadecimal
+            let v = if '0' <= c <= '9' { c - '0' } else if 'a' <= c <= 'f' { c - 87 } else if 'A' <= c <= 'F' { c - 55 } else { 16 }
+            if v < 16 { fetches[f].chunk_left = clamp(fetches[f].chunk_left * 16 + v) } else if c == '\n' { fetches[f].chunk_step = if fetches[f].chunk_left == 0 { 3 } else { 1 } } else if c == ';' { fetches[f].chunk_step = 4 }
+        }
+        1 => {
+            if not body_byte(f, c) {
+                fetch_fail(f, Why.TooBig)
+                return
+            }
+            fetches[f].chunk_left = clamp(fetches[f].chunk_left - 1)
+            if fetches[f].chunk_left == 0 { fetches[f].chunk_step = 2 }
+        }
+        2 => { if c == '\n' { fetches[f].chunk_step = 0 } }
+        4 => { if c == '\n' { fetches[f].chunk_step = if fetches[f].chunk_left == 0 { 3 } else { 1 } } }      // chunk extension, ignored
+        3 => {                                         // trailing lines, up to an empty line
+            if c == '\n' {
+                if fetches[f].chunk_left == 0 { finish(f) }
+                fetches[f].chunk_left = 0
+            } else if c != '\r' { fetches[f].chunk_left = 1 }
+        }
+    }
+}
+fn finish(f: 0..FETCHES) {
+    let s = fetches[f].sock
+    if s < SOCKS {
+        if fetches[f].keep and (fetches[f].length >= 0 or fetches[f].chunked) {
+            owners[s].busy = false
+            owners[s].idle = clamp(ticks + 2000)
+        } else { drop_conn(s) }
+    }
+    fetches[f].sock = SOCKS
+    let st = fetches[f].status
+    if st == 301 or st == 302 or st == 303 or st == 307 or st == 308 {
+        if fetches[f].redirects >= 8 {
+            fetches[f].state = Fs.Failed
+            fetches[f].why = Why.TooManyRedirects
+        } else {
+            fetches[f].state = Fs.Resolve
+            fetches[f].cleared = false
+            fetches[f].seen = ticks
+        }
+        return
+    }
+    fetches[f].state = Fs.Done
+}
+
+var feed: [8192]u8 = zero
+var got: [16640]u8 = zero                  // plain text, out of TLS
+fn pump(f: 0..FETCHES) {
+    let s = fetches[f].sock
+    if s >= SOCKS { return }
+    var rounds: 0..=48 = 0
+    while rounds < 48 {
+        rounds += 1
+        let n = tcp_read(s, mut feed)
+        if n == 0 or n > 8192 { break }
+        fetches[f].seen = ticks
+        var at = 0
+        var spins: 0..=64 = 0
+        while at < n and spins < 64 {
+            spins += 1
+            at = clamp(at + tls_input(mut tls[s], feed[at..n]))
+            if tls[s].app_len > 0 {
+                let m = tls[s].app_len
+                got = tls[s].app
+                tls[s].app_len = 0
+                // Response complete: the connection is given back, but it must be read to the end to stay in step.
+                if fetches[f].sock == s { http_feed(f, got[0..m]) } else { drop_conn(s) }
+            }
+            if tls[s].stage == Stage.Failed {
+                if fetches[f].sock != s { return }
+                fetches[f].tls_error = tls[s].error
+                fetches[f].trust = tls[s].trust
+                fetch_fail(f, Why.NotSecure)
+                return
+            }
+            if tls[s].stage == Stage.Closed { break }
+        }
+        flush_tls(s)
+        if fetches[f].sock != s { return }
+    }
+}
+fn fetch_poll(f: 0..FETCHES) {
+    let st = fetches[f].state
+    if st == Fs.Idle or st == Fs.Done or st == Fs.Failed { return }
+    if ticks > fetches[f].seen + (if f == 0 { 350 } else { 1500 }) {
+        fetch_fail(f, if my_ip == 0 { Why.NoNetwork } else if st == Fs.Resolve { Why.NoName } else if st == Fs.Connect or st == Fs.Secure { Why.NoConnection } else { Why.Timeout })
+        return
+    }
+    if not net_up() { return }
+    if st == Fs.Resolve {
+        let h = fetches[f].url.host_len
+        if not fetches[f].cleared {        // before even asking the network for the name
+            if plug_connect(fetches[f].url.host[0..h], fetches[1].url.host[0..fetches[1].url.host_len]) {
+                fetch_fail(f, Why.Extension)
+                return
+            }
+            fetches[f].cleared = true
+        }
+        let k = dns_want(fetches[f].url.host[0..h])
+        if k < 64 {
+            if names[k].state == 3 { fetch_fail(f, if dns_down { Why.NoDns } else { Why.NoName }) }
+            if names[k].state == 2 {
+                if private_ip(names[k].ip) { fetch_fail(f, Why.PrivateAddress) } else { fetches[f].state = Fs.Connect }
+            }
+        }
+        return
+    }
+    if st == Fs.Connect {
+        if f == 0 {
+            connect(0, DNS_ADDR[dns_service][dns_turn])
+            return
+        }
+        let k = dns_find(fetches[f].url.host[0..fetches[f].url.host_len])
+        if k < 64 { connect(f, names[k].ip) }
+        return
+    }
+    let s = fetches[f].sock
+    if s >= SOCKS { return }
+    if tcp_dead(s) {
+        fetch_fail(f, Why.NoConnection)
+        return
+    }
+    if st == Fs.Secure and tcp_ready(s) and tls[s].stage == Stage.Idle {
+        tls_start(mut tls[s], fetches[f].url.host[0..fetches[f].url.host_len], f != 0 or dns_service != 0, random_key(), random_key(), wall_time())
+        flush_tls(s)
+    }
+    pump(f)
+    if fetches[f].state == Fs.Secure and s < SOCKS {
+        if tls[s].stage == Stage.Open {
+            fetches[f].secured = ticks
+            send_request(f)
+        }
+    }
+    let ended = socks[s].state == Tcp.PeerClosed and socks[s].rx_len == 0 or tls[s].stage == Stage.Closed
+    if ended and fetches[f].sock == s {
+        if fetches[f].state == Fs.Body and fetches[f].length < 0 and not fetches[f].chunked and tls[s].stage == Stage.Closed { finish(f) } else if fetches[f].reused and fetches[f].state == Fs.Head and fetches[f].head_len == 0 {
+            drop_conn(s)                               // connection closed while idle: open another one
+            fetches[f].sock = SOCKS
+            fetches[f].state = Fs.Connect
+        } else { fetch_fail(f, Why.BadAnswer) }
+    }
+}
+fn http_poll() {
+    net_poll()
+    dns_poll()
+    for f in 0..FETCHES { fetch_poll(f) }
+    for s in 0..SOCKS {
+        if owners[s].open and not owners[s].busy { if ticks > owners[s].idle or not tcp_ready(s) { drop_conn(s) } }
+    }
+}
+fn http_busy() -> bool {
+    for f in 0..FETCHES {
+        let s = fetches[f].state
+        if s != Fs.Idle and s != Fs.Done and s != Fs.Failed { return true }
+    }
+    return false
+}
+// Decompresses the body into `plain`; returns its size.
+fn body_plain(f: 0..FETCHES) -> 0..=PLAIN {
+    let n = fetches[f].body_len
+    if fetches[f].gzip { return clamp(gunzip(fetches[f].body[0..n], mut plain) else 0) }
+    for i in 0..n { plain[i] = fetches[f].body[i] }
+    return n
+}
+fn why_text(w: Why) -> str {
+    return match w {
+        Why.None => ""
+        Why.NoNetwork => "The machine is not connected to the network."
+        Why.NoDns => "The encrypted DNS is not answering. This network may be blocking it."
+        Why.NoName => "This site name cannot be found."
+        Why.NoConnection => "The site is not responding."
+        Why.NotSecure => "The connection is not secure: it was cut."
+        Why.TooManyRedirects => "The site loops back, or redirects to a forbidden address."
+        Why.BadAnswer => "The site's reply is unintelligible or incomplete."
+        Why.TooBig => "This document is too large for Borne, or damaged."
+        Why.Timeout => "The site is taking too long to reply."
+        Why.BadAddress => "This address is not an HTTPS web page."
+        Why.Extension => "One of your extensions refuses this site."
+        Why.PrivateAddress => "This public name points to a private machine: access blocked."
+    }
+}
+fn net_forget() {                                      // erases connections, names and received pages
+    for f in 0..FETCHES {
+        fetch_clear(f)
+        wipe(mut fetches[f].body)
+        wipe(mut fetches[f].head)
+    }
+    for s in 0..SOCKS { if owners[s].open { drop_conn(s) } }
+    wipe(mut names)
+    wipe(mut plain)
+    plug_forget()
+    asking = 64
+}

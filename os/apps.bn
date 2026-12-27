@@ -1,0 +1,391 @@
+// BorneOS: monitor, 3D torus, snake, paint, calculator, about
+
+// ================================================================ Monitor
+const HIST = 120
+var cpu_hist: [HIST]0..=100 = zero
+var cpu_now: 0..=100 = 0
+var frames: u32 = 0
+var fps: u32 = 0
+
+fn monitor_push(v: 0..=100) {
+    for i in 1..HIST { cpu_hist[i - 1] = cpu_hist[i] }
+    cpu_hist[HIST - 1] = v
+    cpu_now = v
+    refresh(App.Monitor)
+}
+fn monitor_draw(x: Px, y: Px, w: Px, h: Px) {
+    var t: Text = zero
+    format(mut t, "{cpu_now} %")
+    label(Font.Big, x + 22, y + 14, t, INK)
+    text(Font.Small, x + 22, y + 46, "processor", MUTED)
+    t = zero
+    format(mut t, "{fps}")
+    label(Font.Big, x + 140, y + 14, t, INK)
+    text(Font.Small, x + 140, y + 46, "frames per second", MUTED)
+    t = zero
+    format(mut t, "{ticks / 100} s")
+    label(Font.Big, x + 290, y + 14, t, INK)
+    text(Font.Small, x + 290, y + 46, "since boot", MUTED)
+    t = zero
+    format(mut t, "{kernel_end / 1048576} MiB")
+    label(Font.Big, clamp(x + 430), y + 14, t, INK)
+    text(Font.Small, clamp(x + 430), y + 46, "kernel memory", MUTED)
+    let gx = x + 22
+    let gy = y + 74
+    let gw = w - 44
+    let gh: 40..=600 = clamp(h - 240)
+    round_rect(gx, gy, gw, gh, 8, NIGHT, 255, false)
+    for k in 1..4 { tint_rect(gx + 8, gy + gh * k / 4, gw - 16, 1, 0xFF9CC3E0, 40) }
+    let step = f32(gw - 20) / f32(HIST - 1)
+    for i in 1..HIST {
+        let y0 = f32(gy + gh - 8) - f32(cpu_hist[i - 1]) * f32(gh - 16) / 100.0
+        let y1 = f32(gy + gh - 8) - f32(cpu_hist[i]) * f32(gh - 16) / 100.0
+        stroke(f32(gx + 10) + step * f32(i - 1), y0, f32(gx + 10) + step * f32(i), y1, 2.0, AMBER)
+    }
+    // processor time per application
+    var total: u64 = 1
+    for c in app_cycles { total = clamp(total + c) }
+    var row: 0..=9 = 0
+    for a in ALL {
+        if not wins[a.index].open or row >= 7 { continue }
+        let ry = gy + gh + 14 + row * 20
+        if ry > y + h - 18 { break }
+        text(Font.Ui, x + 22, clamp(ry - 2), TITLES[a.index], INK)
+        let share = clamp(app_cycles[a.index] / (total / 1000 + 1), 0..=1000)
+        round_rect(x + 150, clamp(ry + 4), clamp((w - 250) * share / 1000 + 6), 8, 4, TEAL, 255, false)
+        t = zero
+        format(mut t, "{share / 10} %")
+        label(Font.Small, clamp(x + w - 66), clamp(ry), t, MUTED)
+        row = clamp(row + 1)
+    }
+}
+
+// ================================================================ 3D torus: software rendering, depth buffer
+const TW = 400
+const TH = 320
+const RINGS = 30
+const SIDES = 16
+struct Vec { x: f32, y: f32, z: f32 }
+struct Pt { x: -4000..=4000, y: -4000..=4000, z: 0..=60000 }
+var tor_px: [TH][TW]u32 = zero
+var tor_z: [TH][TW]u16 = zero
+var tor_v: [RINGS][SIDES]Vec = zero
+var tor_n: [RINGS][SIDES]Vec = zero
+var tor_p: [RINGS][SIDES]Pt = zero
+var tor_l: [RINGS][SIDES]0..=255 = zero
+var tor_a: f64 = 0.4
+var tor_b: f64 = 0.2
+
+fn torus_init() {
+    for i in 0..RINGS {
+        let u = f64(i) * 6.283185307179586 / f64(RINGS)
+        for j in 0..SIDES {
+            let v = f64(j) * 6.283185307179586 / f64(SIDES)
+            tor_n[i][j] = Vec(x: f32(cos(v) * cos(u)), y: f32(cos(v) * sin(u)), z: f32(sin(v)))
+            tor_v[i][j] = Vec(x: f32((1.0 + 0.42 * cos(v)) * cos(u)), y: f32((1.0 + 0.42 * cos(v)) * sin(u)), z: f32(0.42 * sin(v)))
+        }
+    }
+}
+fn torus_step() {
+    tor_a = tor_a + 0.045
+    tor_b = tor_b + 0.028
+    let ca = f32(cos(tor_a))
+    let sa = f32(sin(tor_a))
+    let cb = f32(cos(tor_b))
+    let sb = f32(sin(tor_b))
+    for y in 0..TH {
+        for x in 0..TW {
+            tor_px[y][x] = 0xFF10212A
+            tor_z[y][x] = 65535
+        }
+    }
+    for i in 0..RINGS {
+        for j in 0..SIDES {
+            let p = spin(tor_v[i][j], ca, sa, cb, sb)
+            let n = spin(tor_n[i][j], ca, sa, cb, sb)
+            let k = 330.0 / (p.z + 3.4)
+            tor_p[i][j] = Pt(x: clamp(int(p.x * k * 1.05) + TW / 2), y: clamp(int(p.y * k * 1.05) + TH / 2), z: clamp(int((p.z + 2.0) * 14000.0)))
+            tor_l[i][j] = clamp(int((0.25 + max(n.x * 0.35 - n.y * 0.55 - n.z * 0.75, 0.0) * 0.9) * 230.0))
+        }
+    }
+    for i in 0..RINGS {
+        let i2 = (i + 1) % RINGS
+        for j in 0..SIDES {
+            let j2 = (j + 1) % SIDES
+            let c = if (i / 3 + j / 4) % 2 == 0 { AMBER } else { 0xFF3FB3A3 }
+            triangle(tor_p[i][j], tor_p[i2][j2], tor_p[i2][j], tor_l[i][j], tor_l[i2][j2], tor_l[i2][j], c)
+            triangle(tor_p[i][j], tor_p[i][j2], tor_p[i2][j2], tor_l[i][j], tor_l[i][j2], tor_l[i2][j2], c)
+        }
+    }
+    refresh(App.Torus)
+}
+fn spin(p: Vec, ca: f32, sa: f32, cb: f32, sb: f32) -> Vec {
+    let y = p.y * ca - p.z * sa
+    let z = p.y * sa + p.z * ca
+    return Vec(x: p.x * cb + z * sb, y: y, z: z * cb - p.x * sb)
+}
+fn triangle(a: Pt, b: Pt, c: Pt, la: 0..=255, lb: 0..=255, lc: 0..=255, col: u32) {
+    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if area <= 0 { return }                              // back face
+    let x0 = max(min(a.x, min(b.x, c.x)), 0)
+    let x1 = min(max(a.x, max(b.x, c.x)) + 1, TW)
+    let y0 = max(min(a.y, min(b.y, c.y)), 0)
+    let y1 = min(max(a.y, max(b.y, c.y)) + 1, TH)
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let w0 = (b.x - x) * (c.y - y) - (b.y - y) * (c.x - x)
+            let w1 = (c.x - x) * (a.y - y) - (c.y - y) * (a.x - x)
+            let w2 = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)
+            if w0 >= 0 and w1 >= 0 and w2 >= 0 {
+                let z = clamp((w0 * a.z + w1 * b.z + w2 * c.z) / area, u16)
+                if z < tor_z[y][x] {
+                    tor_z[y][x] = z
+                    tor_px[y][x] = mix(0xFF10212A, col, clamp((w0 * la + w1 * lb + w2 * lc) / area))
+                }
+            }
+        }
+    }
+}
+fn torus_draw(x: Px, y: Px) {
+    for j in 0..TH {
+        let sy = y + 10 + j
+        if sy < clip.y0 or sy >= clip.y1 { continue }
+        for i in 0..TW {
+            let sx = x + 10 + i
+            if clip.x0 <= sx < clip.x1 { back[sy][sx] = tor_px[j][i] }
+        }
+    }
+}
+
+// ================================================================ Snake
+const GW = 24
+const GH = 18
+struct Cell { x: 0..GW, y: 0..GH }
+var body: [432]Cell = zero                 // 24 x 18 squares
+var body_len: 1..=432 = 4
+var dir_x: -1..=1 = 1
+var dir_y: -1..=1 = 0
+var turn_x: -1..=1 = 1
+var turn_y: -1..=1 = 0
+var apple: Cell = Cell(x: 16, y: 9)
+var snake_dead: bool = false
+keep var snake_best: 0..=432 = 0
+var seed: u32 = 2463534242
+
+fn random(n: 1..=65536) -> 0..65536 {
+    seed = seed ^ wrap(seed << 13, u32)
+    seed = seed ^ seed >> 17
+    seed = seed ^ wrap(seed << 5, u32)
+    return seed % n
+}
+fn snake_reset() {
+    body_len = 4
+    for i in 0..4 { body[i] = Cell(x: 8 - i, y: 9) }
+    dir_x = 1
+    dir_y = 0
+    turn_x = 1
+    turn_y = 0
+    snake_dead = false
+}
+fn snake_turn(x: -1..=1, y: -1..=1) {
+    if x != -dir_x or y != -dir_y {
+        turn_x = x
+        turn_y = y
+    }
+}
+fn snake_step() {
+    if snake_dead { return }
+    dir_x = turn_x
+    dir_y = turn_y
+    let head = body[0]
+    let nx = fit(head.x + dir_x, 0..GW) else {
+        snake_dead = true
+        refresh(App.Snake)
+        return
+    }
+    let ny = fit(head.y + dir_y, 0..GH) else {
+        snake_dead = true
+        refresh(App.Snake)
+        return
+    }
+    let eat = nx == apple.x and ny == apple.y
+    for i in 0..body_len - 1 { if body[i].x == nx and body[i].y == ny { snake_dead = true } }
+    if eat {
+        body_len = clamp(body_len + 1)
+        apple = Cell(x: clamp(random(GW)), y: clamp(random(GH)))
+        snake_best = max(snake_best, body_len - 4)
+    }
+    for i in reversed 1..body_len { body[i] = copy(body[i - 1]) }
+    body[0] = Cell(x: nx, y: ny)
+    refresh(App.Snake)
+}
+fn snake_draw(x: Px, y: Px) {
+    let ox = x + 10
+    let oy = y + 38
+    var t: Text = zero
+    format(mut t, "Score {body_len - 4}")
+    label(Font.Bold, ox + 4, y + 11, t, INK)
+    t = zero
+    format(mut t, "Best {snake_best}")
+    label(Font.Ui, ox + 390, y + 11, t, MUTED)
+    round_rect(ox, oy, GW * 20, GH * 20, 6, 0xFF24383F, 255, false)
+    disc(ox + apple.x * 20 + 10, oy + apple.y * 20 + 10, 7, BRICK)
+    for i in reversed 0..body_len {
+        let c = body[i]
+        round_rect(ox + c.x * 20 + 1, oy + c.y * 20 + 1, 18, 18, if i == 0 { 7 } else { 5 }, if i == 0 { AMBER } else { mix(0xFF8DBF5A, 0xFF3F6F3B, clamp(i * 9)) }, 255, false)
+    }
+    if snake_dead {
+        tint_rect(ox, oy, GW * 20, GH * 20, NIGHT, 170)
+        text_center(Font.Big, ox, oy + 140, GW * 20, "Game over", PAPER)
+        text_center(Font.Ui, ox, oy + 180, GW * 20, "Enter to play again", PAPER)
+    }
+}
+
+// ================================================================ Paint
+const CW = 600
+const CH = 400
+const INKS: [8]u32 = [INK, BRICK, AMBER, TEAL, SKY, PLUM, 0xFF5B8C3E, WHITE]
+var canvas: [CH][CW]u32 = [[WHITE repeat CW] repeat CH]
+var ink: 0..8 = 0
+var brush: 2..=20 = 6
+var pen_x: Px = 0
+var pen_y: Px = 0
+var painting: bool = false
+
+fn dab(cx: i32, cy: i32) {
+    let r2 = brush * brush
+    for y in max(cy - brush, 0)..min(cy + brush + 1, CH) {
+        for x in max(cx - brush, 0)..min(cx + brush + 1, CW) {
+            if (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r2 { canvas[y][x] = INKS[ink] }
+        }
+    }
+}
+fn paint_to(x: Px, y: Px) {
+    let dx = x - pen_x
+    let dy = y - pen_y
+    let n: 1..=2000 = clamp(max(abs(dx), abs(dy)) / 2 + 1)
+    for i in 1..=n { dab(clamp(pen_x + dx * i / n), clamp(pen_y + dy * i / n)) }
+    let w = wins[App.Paint.index]
+    let pad = brush + 3
+    damage(clamp(w.x + 10 + min(x, pen_x) - pad), clamp(w.y + TITLE + 48 + min(y, pen_y) - pad), clamp(abs(dx) + pad * 2 + 1), clamp(abs(dy) + pad * 2 + 1))
+    pen_x = x
+    pen_y = y
+}
+fn paint_click(px: Px, py: Px) {
+    if py < 44 {
+        for i in 0..8 { if inside(px, py, 14 + i * 34, 8, 28, 28) { ink = i } }
+        if inside(px, py, 300, 8, 28, 28) { brush = clamp(brush - 2) }
+        if inside(px, py, 366, 8, 28, 28) { brush = clamp(brush + 2) }
+        if inside(px, py, 516, 8, 90, 28) { for y in 0..CH { for x in 0..CW { canvas[y][x] = WHITE } } }
+        refresh(App.Paint)
+        return
+    }
+    painting = true
+    pen_x = clamp(px - 10)
+    pen_y = clamp(py - 48)
+    paint_to(pen_x, pen_y)
+}
+fn paint_draw(x: Px, y: Px) {
+    for i in 0..8 {
+        if i == ink { round_rect(x + 11 + i * 34, y + 5, 34, 34, 9, AMBER, 255, false) }
+        round_rect(x + 14 + i * 34, y + 8, 28, 28, 7, if INKS[i] == WHITE { LINE } else { INKS[i] }, 255, false)
+        if INKS[i] == WHITE { round_rect(x + 15 + i * 34, y + 9, 26, 26, 6, WHITE, 255, false) }
+    }
+    button(x + 300, y + 8, 28, 28, "-", SAND, INK)
+    disc(x + 347, y + 22, brush, INK)
+    button(x + 366, y + 8, 28, 28, "+", SAND, INK)
+    button(x + 516, y + 8, 90, 28, "Clear", SAND, INK)
+    for j in 0..CH {
+        let sy = y + 48 + j
+        if sy < clip.y0 or sy >= clip.y1 { continue }
+        for i in 0..CW {
+            let sx = x + 10 + i
+            if clip.x0 <= sx < clip.x1 { back[sy][sx] = canvas[j][i] }
+        }
+    }
+}
+
+// ================================================================ Calculator
+const KEYS: [5][4]str = [["C", "(", ")", "/"], ["7", "8", "9", "*"], ["4", "5", "6", "-"], ["1", "2", "3", "+"], ["0", ".", "←", "="]]
+var expr_s: [40]u8 = zero
+var expr_n: 0..=40 = 0
+var calc_t: Text = zero
+
+fn calc_press(s: str) {
+    match s {
+        "C" => {
+            expr_n = 0
+            calc_t = zero
+        }
+        "←" => expr_n = clamp(expr_n - 1)
+        "=" => {
+            calc_t = zero
+            if let v = evaluate(expr_s[0..expr_n]) { neat(mut calc_t, v) } else { text_str(mut calc_t, "error") }
+        }
+        else => {
+            if expr_n < 24 {
+                expr_s[expr_n] = s[0] else '0'
+                expr_n += 1
+            }
+        }
+    }
+    refresh(App.Calc)
+}
+fn calc_key(k: Key) {
+    match k {
+        Key.Char(c) => {
+            if expr_n < 24 and ('0' <= c <= '9' or c == '+' or c == '-' or c == '*' or c == '/' or c == '(' or c == ')' or c == '.' or c == ',') {
+                expr_s[expr_n] = c
+                expr_n += 1
+                refresh(App.Calc)
+            }
+            if c == '=' { calc_press("=") }
+        }
+        Key.Enter => calc_press("=")
+        Key.Back => calc_press("←")
+        Key.Delete => calc_press("C")
+        else => { }
+    }
+}
+fn calc_click(px: Px, py: Px) {
+    for r in 0..5 { for c in 0..4 {
+        if inside(px, py, 14 + c * 64, 104 + r * 50, 58, 44) { calc_press(KEYS[r][c]) }
+    } }
+}
+fn calc_draw(x: Px, y: Px) {
+    round_rect(x + 14, y + 14, 250, 78, 9, 0xFFDDE8DF, 255, false)
+    latin(Font.Ui, x + 26, y + 22, expr_s[0..expr_n], MUTED)
+    let n = calc_t.len
+    text(Font.Big, clamp(x + 252 - text_width(Font.Big, calc_t.buf[0..n])), y + 52, calc_t.buf[0..n], INK)
+    for r in 0..5 { for c in 0..4 {
+        let hot = r == 4 and c == 3
+        button(x + 14 + c * 64, y + 104 + r * 50, 58, 44, KEYS[r][c], if hot { AMBER } else if c == 3 { 0xFFD9D1C1 } else { WHITE }, INK)
+    } }
+}
+
+// ================================================================ About
+fn about_draw(x: Px, y: Px) {
+    round_rect(x + 28, y + 26, 84, 84, 20, BRICK, 255, false)
+    logo(clamp(x + 70), clamp(y + 68), 1.7, PAPER)
+    text(Font.Big, x + 134, y + 34, "BorneOS 0.1.0", INK)
+    text(Font.Ui, x + 134, y + 68, "A system written in Borne, where everything is bounded", MUTED)
+    text(Font.Ui, x + 134, y + 87, "and proven before it boots.", MUTED)
+    var t: Text = zero
+    format(mut t, "{PROOFS}")
+    label(Font.Big, x + 32, y + 136, t, TEAL)
+    text(Font.Small, x + 32, y + 168, "proofs established", MUTED)
+    t = zero
+    format(mut t, "{TOTAL_LINES}")
+    label(Font.Big, x + 182, y + 136, t, TEAL)
+    text(Font.Small, x + 182, y + 168, "lines of Borne", MUTED)
+    t = zero
+    format(mut t, "{TRUSTED_LINES}")
+    label(Font.Big, x + 332, y + 136, t, TEAL)
+    text(Font.Small, x + 332, y + 168, "trusted lines", MUTED)
+    button(x + 28, y + 244, 130, 32, "Restart", SAND, INK)
+    button(x + 170, y + 244, 130, 32, "Shutdown", BRICK, WHITE)
+}
+fn about_click(px: Px, py: Px) {
+    if inside(px, py, 28, 244, 130, 32) { reboot() }
+    if inside(px, py, 170, 244, 130, 32) { power_off() }
+}

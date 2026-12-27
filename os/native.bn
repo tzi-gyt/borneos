@@ -1,0 +1,109 @@
+// BorneOS: machine code of the studio and extensions. It runs in ring 3 of the processor, without any privilege:
+// only its own pages are visible to it. Its code pages are writable or executable, never both.
+const PAGES_AT = 0x61000                       // 4 KiB page tables, taken when needed
+const PAGES_N = 15
+var pool_n: 0..=PAGES_N = 0
+var native_ok: bool = true
+var user_stack: [512]u64 = zero            // one page, shared: a single program runs at a time
+var user_faults: u32 = 0
+enum Rights { Private, Write, Read, Run }  // Private: kernel only. The other three: also visible from ring 3.
+
+// Sets the permissions of the whole pages [from, from + size), and of nothing else.
+trusted fn page_rights(from: u64, size: 0..=16777216, r: Rights) {
+    let nx: u64 = 0x8000000000000000
+    if from & 4095 != 0 or size & 4095 != 0 or from >= 0x80000000 {
+        native_ok = false
+        return
+    }
+    mem_store64(0x70000, mem_load64(0x70000) | 4)
+    mem_store64(0x71000, mem_load64(0x71000) | 4)
+    var at = from
+    while at < from + size and at < 0x90000000 {
+        let slot = wrap(0x72000 + (at >> 21) * 8, u64)
+        if mem_load64(slot) & 0x80 != 0 {  // large data page: new table, same permissions
+            if pool_n >= PAGES_N {
+                native_ok = false
+                return
+            }
+            let table: u64 = PAGES_AT + pool_n * 4096
+            pool_n += 1
+            for i in 0..512 { mem_store64(table + i * 8, wrap((at >> 21 << 21) + i * 4096 | 3 | nx, u64)) }
+            mem_store64(slot, table | 7)
+        } else { mem_store64(slot, mem_load64(slot) | 7) }     // the final permission is that of each page
+        let table = mem_load64(slot) & 0xFFFFFFFFFF000
+        mem_store64(wrap(table + (at >> 12 & 511) * 8), at | match r {
+            Rights.Private => nx | 3
+            Rights.Write => nx | 7
+            Rights.Read => nx | 5
+            Rights.Run => 5
+        })
+        at += 4096
+    }
+    asm("mov cr3, $0", 0x70000)
+}
+trusted fn user_run(at: u64, state: u64, door: u64, beats: u32) -> u64 {
+    user_stack[511] = door                 // `ret` leads here: the instruction that hands back to the kernel
+    let r = asm_get("mov rax, $1\nmov rcx, $2\nmov rdx, $3\nmov r8, $4\ncall user_enter\nmov $0, rax", at, state, addr_of(user_stack) + 4088, beats)
+    if r != 0 { user_faults = clamp(user_faults + 1) }
+    return r
+}
+
+// ---------------------------------------------------------------- studio
+trusted fn native_setup() {                // areas shared with the produced code
+    page_rights(addr_of(user_stack), 4096, Rights.Write)
+    page_rights(addr_of(vst), STACK * 16, Rights.Write)
+    page_rights(addr_of(vcalls), CALLS * 32, Rights.Write)
+    page_rights(addr_of(vmem), CELLS * 8, Rights.Write)
+    page_rights(addr_of(jst), 4096, Rights.Write)
+    page_rights(addr_of(xmem), XSLOTS * XCELLS * 8, Rights.Write)
+    page_rights(addr_of(xctx), XSLOTS * 4096, Rights.Write)
+    page_rights(addr_of(xcalls), XCALLS * 32, Rights.Write)
+    page_rights(addr_of(xst), XSTACK * 16, Rights.Write)
+    // the kernel can no longer execute a ring 3 page by mistake (SMEP), if the processor supports it
+    if asm_get("push rbx\nmov eax, 7\nxor ecx, ecx\ncpuid\nmov eax, ebx\npop rbx\nmov $0, rax") & 128 != 0 { asm("mov rax, cr4\nor eax, 0x100000\nmov cr4, rax") }
+}
+trusted fn jit_open() {
+    jskip = clamp((4096 - (addr_of(jbuf) & 4095)) & 4095)
+    let base_ = addr_of(jbuf) + jskip
+    page_rights(base_, JSIZE, Rights.Private)
+    page_rights(addr_of(jreturn), 163840, Rights.Private)
+    jst[J_BASE] = base_
+    jst[J_VST] = addr_of(vst)
+    jst[J_CALLS] = addr_of(vcalls)
+    jst[J_RET] = addr_of(jreturn)
+    jst[J_MEM] = addr_of(vmem)
+}
+trusted fn jit_seal() {
+    jbuf[jskip + JSIZE - 16] = 0xCD        // int 0x30
+    jbuf[jskip + JSIZE - 15] = 0x30
+    page_rights(addr_of(jbuf) + jskip, JSIZE, Rights.Run)
+    page_rights(addr_of(jreturn), 163840, Rights.Read)
+    if not native_ok { jready = false }
+}
+trusted fn jit_enter(target_: u64) {
+    if user_run(target_, addr_of(jst), wrap(jst[J_BASE] + JSIZE - 16), 100) != 0 {
+        vm_break("stopped by the processor: access outside its area")
+        jready = false
+    }
+}
+
+// ---------------------------------------------------------------- extensions
+trusted fn ext_rights(k: 0..XSLOTS, r: Rights) {
+    if r == Rights.Run {
+        xcode[k][XCODE - 16] = 0xCD
+        xcode[k][XCODE - 15] = 0x30
+    }
+    page_rights(addr_of(xcode[k]), XCODE, r)
+    page_rights(addr_of(xret[k]), XPCS * 4, if r == Rights.Run { Rights.Read } else { r })
+}
+trusted fn ext_enter(k: 0..XSLOTS, enter: 0..XCODE, go: 0..XCODE) -> u64 {
+    let base_ = addr_of(xcode[k])
+    xctx[k][J_BASE] = base_
+    xctx[k][J_VST] = addr_of(xst)
+    xctx[k][J_FNP] = addr_of(xst)
+    xctx[k][J_CALLS] = addr_of(xcalls)
+    xctx[k][J_RET] = addr_of(xret[k])
+    xctx[k][J_MEM] = addr_of(xmem[k])
+    xctx[k][J_GO] = wrap(base_ + go)
+    return user_run(wrap(base_ + enter), addr_of(xctx[k]), wrap(base_ + XCODE - 16), 30)
+}

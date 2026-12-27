@@ -1,0 +1,49 @@
+// BorneOS: cryptographic randomness, a ChaCha20 generator reseeded continuously.
+var pool: Key32 = zero
+var pool_reads: u64 = 0
+
+trusted(rng) fn hardware_noise() -> u64 {
+    // RDRAND if it exists, always mixed with the cycle counter
+    let features = asm_get("push rbx\nmov eax, 1\nxor ecx, ecx\ncpuid\npop rbx\nmov $0, rcx")
+    var x = cycles()
+    if features >> 30 & 1 == 1 { x = x ^ asm_get("rdrand rax\nmov $0, rax") }
+    return x
+}
+fn stir(value: u64) {
+    var b: [8]u8 = zero
+    for i in 0..8 { b[i] = value >> (i * 8) & 255 }
+    var s: Sha256 = zero
+    sha256_init(mut s)
+    sha256_add(mut s, pool)
+    sha256_add(mut s, b)
+    var o: Key32 = zero
+    sha256_end(mut s, mut o)
+    pool = o
+    wipe(mut o)
+}
+fn rng_setup() {
+    for _ in 0..64 {
+        stir(hardware_noise())
+        stir(irq_noise)
+        stir(cycles())                     // execution jitter between two digests
+    }
+}
+fn random_key() -> Key32 {
+    stir(wrap(irq_noise ^ cycles()))
+    stir(hardware_noise())
+    pool_reads = wrap(pool_reads + 1)
+    var n: [12]secret u8 = zero
+    var ks: [256]secret u8 = zero
+    chacha_blocks(pool, n, clamp(pool_reads), mut ks)
+    var o: Key32 = zero
+    for i in 0..32 {
+        pool[i] = ks[i]                    // the previous state cannot be recovered
+        o[i] = ks[64 + i]
+    }
+    wipe(mut ks)
+    return o
+}
+fn random_u32() -> u32 {
+    let k = random_key()
+    return reveal(k[0]) | reveal(k[1]) << 8 | reveal(k[2]) << 16 | reveal(k[3]) << 24
+}

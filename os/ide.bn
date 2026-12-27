@@ -1,0 +1,839 @@
+// BorneOS: the Studio, a development environment. Documents, history, checking, name index.
+// The compiler (folder self/ of the language) is written in Borne; it checks the program while you type.
+const SHEETS = 8
+const UNDOS = 3000
+const UBYTES = 98304
+const MARKED = 3000                        // lines that can carry a breakpoint
+type Pos = 0..=FSIZE
+
+struct Folio { open: bool, file: 0..FILES, len: Pos, cur: Pos, anchor: Pos, top: Pos, left: 0..=2000, goal: Pos, changed: bool }
+var folios: [SHEETS]Folio = zero
+var leaf: [SHEETS][FSIZE]u8 = zero
+var stops: [SHEETS][MARKED]bool = zero
+var sh: 0..SHEETS = 0                      // document shown
+var line_at: [FSIZE + 1]Pos = zero         // start of each line of the document shown
+var line_n: 1..=FSIZE + 1 = 1
+var rev: u32 = 0                           // changes at each modification
+var clipb: [FSIZE]u8 = zero                // clipboard
+var clip_n: Pos = 0
+
+// ---------------------------------------------------------------- lines
+fn index_lines() {
+    let n = folios[sh].len
+    line_n = 1
+    line_at[0] = 0
+    for i in 0..n {
+        if leaf[sh][i] == '\n' and line_n <= FSIZE {
+            line_at[line_n] = i + 1
+            line_n += 1
+        }
+    }
+}
+fn line_of(p: Pos) -> 0..=FSIZE {
+    var lo: 0..=FSIZE + 1 = 0
+    var hi: 0..=FSIZE + 1 = line_n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if line_at[mid] <= p { lo = mid + 1 } else { hi = mid }
+    }
+    return clamp(lo - 1)
+}
+fn line_from(l: 0..=FSIZE) -> Pos { return line_at[min(l, line_n - 1)] }
+fn line_to(l: 0..=FSIZE) -> Pos {          // end of line, without the newline
+    if l + 1 < line_n { return clamp(line_at[l + 1] - 1) }
+    return folios[sh].len
+}
+fn char_at(p: i32) -> u8 { return if 0 <= p < folios[sh].len and p < FSIZE { leaf[sh][p] } else { 0 } }
+
+// ---------------------------------------------------------------- modifications and history
+struct Undo { sheet: 0..=SHEETS, at: Pos, del: Pos, ins: Pos, data: 0..=UBYTES, done: bool, group: u32 }
+var undos: [UNDOS]Undo = zero
+var undo_n: 0..=UNDOS = 0
+var ubytes: [UBYTES]u8 = zero              // bytes removed then bytes added, end to end
+var ubyte_n: 0..=UBYTES = 0
+var group: u32 = 0
+
+// Replaces del bytes at `at` by s. False if the document would overflow.
+fn splice(t: 0..SHEETS, at: Pos, del: Pos, s: []u8) -> bool {
+    let n = folios[t].len
+    if at > n { return false }
+    let d = min(del, n - at)
+    if s.len > FSIZE { return false }
+    let grown = n - d + s.len
+    if grown > FSIZE or grown < 0 { return false }
+    var gone: 0..=FSIZE = 0
+    var come: 0..=FSIZE = 0
+    var row: 0..=FSIZE = 0
+    for i in 0..at { if leaf[t][i] == '\n' { row = clamp(row + 1) } }
+    for i in at..at + d { if i < FSIZE { if leaf[t][i] == '\n' { gone = clamp(gone + 1) } } }
+    for c in s { if c == '\n' { come = clamp(come + 1) } }
+    if s.len > d {
+        for i in reversed at + d..n {
+            let to = i + s.len - d
+            if i < FSIZE and to < FSIZE { leaf[t][to] = leaf[t][i] }
+        }
+    } else if s.len < d {
+        for i in at + d..n {
+            let to = i + s.len - d
+            if i < FSIZE and 0 <= to < FSIZE { leaf[t][to] = leaf[t][i] }
+        }
+    }
+    for i in 0..s.len { if at + i < FSIZE { leaf[t][at + i] = s[i] } }
+    folios[t].len = grown
+    folios[t].changed = true
+    if come > gone {                       // breakpoints follow their line
+        let k = come - gone
+        for i in reversed row + 1 + k..MARKED { stops[t][i] = stops[t][i - k] }
+        for i in row + 1..min(row + 1 + k, MARKED) { stops[t][i] = false }
+    } else if gone > come {
+        let k = gone - come
+        for i in row + 1..MARKED { stops[t][i] = stops[t][i + k] else false }
+    }
+    rev = wrap(rev + 1)
+    return true
+}
+fn keep(s: []u8) { for c in s { if ubyte_n < UBYTES {
+    ubytes[ubyte_n] = c
+    ubyte_n += 1
+} } }
+fn forget_undos() {
+    undo_n = 0
+    ubyte_n = 0
+}
+// Modification made by the user: recorded for Ctrl+Z.
+fn edit(at: Pos, del: Pos, s: []u8, join: bool) {
+    let t = sh
+    let n = folios[t].len
+    if at > n { return }
+    let d = min(del, n - at)
+    for k in 0..undo_n { if undos[k].sheet == t and not undos[k].done { undos[k].sheet = SHEETS } }
+    var joined = false
+    if join and d == 0 and undo_n > 0 {
+        let u = undos[undo_n - 1]
+        if u.sheet == t and u.done and u.del == 0 and u.at + u.ins == at and u.data + u.ins == ubyte_n and ubyte_n + s.len <= UBYTES {
+            joined = true
+            undos[undo_n - 1].ins = clamp(u.ins + s.len)
+        }
+    }
+    if not joined {
+        if undo_n >= UNDOS or ubyte_n + d + s.len > UBYTES { forget_undos() }
+        if undo_n < UNDOS {
+            undos[undo_n] = Undo(sheet: t, at: at, del: d, ins: clamp(s.len), data: ubyte_n, done: true, group: group)
+            undo_n += 1
+        }
+        if at + d <= FSIZE { keep(leaf[t][at..at + d]) }
+    }
+    if splice(t, at, d, s) { keep(s) } else {
+        undo_n = clamp(undo_n - 1)
+        note_("the document is full (16 KiB)")
+        return
+    }
+    index_lines()
+    folios[t].cur = clamp(at + s.len)
+    folios[t].anchor = folios[t].cur
+    after_edit()
+}
+fn undo_(back: bool) {
+    var g: u32 = 0
+    var some = false
+    for step_ in 0..UNDOS {
+        var k: 0..=UNDOS = UNDOS
+        if back { for i in 0..undo_n { if undos[i].sheet == sh and undos[i].done { k = i } } } else {
+            for i in reversed 0..undo_n { if undos[i].sheet == sh and not undos[i].done { k = i } }
+        }
+        if k >= UNDOS { break }
+        let u = undos[k]
+        if some and (u.group != g or g == 0) { break }
+        some = true
+        g = u.group
+        let mid = min(u.data + u.del, UBYTES)
+        let end = min(mid + u.ins, UBYTES)
+        if back { _ = splice(sh, u.at, u.ins, ubytes[u.data..mid]) } else { _ = splice(sh, u.at, u.del, ubytes[mid..end]) }
+        undos[k].done = not back
+        folios[sh].cur = clamp(u.at + if back { u.del } else { u.ins })
+        folios[sh].anchor = folios[sh].cur
+        if step_ > UNDOS { break }
+    }
+    if some {
+        index_lines()
+        after_edit()
+    }
+}
+fn after_edit() {
+    let c = folios[sh].cur
+    folios[sh].goal = clamp(c - line_from(line_of(c)))
+    check_due = clamp(ticks + 35)
+    known_fact = zero
+    show_cursor()
+}
+fn sel_from() -> Pos { return min(folios[sh].cur, folios[sh].anchor) }
+fn sel_to() -> Pos { return max(folios[sh].cur, folios[sh].anchor) }
+fn put_bytes(s: []u8, join: bool) {        // replaces the selection
+    let a = sel_from()
+    edit(a, clamp(sel_to() - a), s, join)
+}
+fn put_byte(c: u8, join: bool) {
+    var one: [1]u8 = zero
+    one[0] = c
+    put_bytes(one, join)
+}
+
+// ---------------------------------------------------------------- open files
+fn sheet_of(i: 0..FILES) -> 0..=SHEETS {
+    for t in 0..SHEETS { if folios[t].open and folios[t].file == i { return t } }
+    return SHEETS
+}
+fn show_sheet(t: 0..SHEETS) {
+    sh = t
+    index_lines()
+    comp_n = 0
+    tip = zero
+    known_fact = zero
+    check_due = ticks
+    show_cursor()
+    refresh(App.Ide)
+}
+fn ide_open_file(i: 0..FILES) {
+    let old = sheet_of(i)
+    if old < SHEETS {
+        show_sheet(old)
+        return
+    }
+    var t: 0..=SHEETS = SHEETS
+    for k in 0..SHEETS { if t == SHEETS and not folios[k].open { t = k } }
+    if t == SHEETS {                       // all taken: replaces a saved document
+        for k in 0..SHEETS { if not folios[k].changed { t = k } }
+        if t == SHEETS {
+            note_("too many open files: save or close a tab")
+            return
+        }
+    }
+    let n = fs_open(i) else return
+    close_undos(t)
+    for k in 0..n { leaf[t][k] = io_buf[k] }
+    for k in 0..MARKED { stops[t][k] = false }
+    folios[t] = zero
+    folios[t].open = true
+    folios[t].file = i
+    folios[t].len = n
+    show_sheet(t)
+}
+fn close_undos(t: 0..SHEETS) { for k in 0..undo_n { if undos[k].sheet == t { undos[k].sheet = SHEETS } } }
+fn close_sheet(t: 0..SHEETS) {
+    if folios[t].changed {
+        save_sheet(t)
+        note_(if folios[t].changed { "not saved: the tab stays open" } else { "saved before closing" })
+        if folios[t].changed { return }
+    }
+    close_undos(t)
+    folios[t].open = false
+    if t == sh { for k in 0..SHEETS { if folios[k].open {
+        show_sheet(k)
+        return
+    } } }
+    refresh(App.Ide)
+}
+fn save_sheet(t: 0..SHEETS) {
+    if not folios[t].open { return }
+    for k in 0..folios[t].len { io_buf[k] = leaf[t][k] }
+    if not fs_write(folios[t].file, folios[t].len) { return }
+    folios[t].changed = false
+    refresh(App.Files)
+    refresh(App.Ide)
+}
+// A deleted file closes its tab; a file rewritten elsewhere is read again, unless it has changes here.
+fn file_gone(i: 0..FILES) {
+    let t = sheet_of(i)
+    if t < SHEETS {
+        folios[t].changed = false
+        close_sheet(t)
+    }
+    if doc_file == i { doc_file = FILES }
+}
+fn file_changed(i: 0..FILES) {
+    let t = sheet_of(i)
+    if t < SHEETS and not folios[t].changed {
+        close_undos(t)
+        let n = fs_read(i) else return
+        for k in 0..n { leaf[t][k] = io_buf[k] }
+        folios[t].len = n
+        folios[t].cur = 0
+        folios[t].anchor = 0
+        folios[t].top = 0
+        rev = wrap(rev + 1)
+        if t == sh { show_sheet(t) }
+    }
+}
+fn is_borne(t: 0..SHEETS) -> bool { return folios[t].open and has_suffix(files[folios[t].file], ".bn") }
+
+// ---------------------------------------------------------------- checking while typing
+const IDE_CORE = embed("std/core.bn")
+const IDE_CANVAS = embed("self/canvas.bn")
+struct Mark { at: Pos, end: Pos, line: 0..=FSIZE, warn: bool, mod: 0..10, here: bool, d: 0..DIAGS }
+var marks: [DIAGS]Mark = zero
+var marks_n: 0..=DIAGS = 0
+var errors_n: 0..=DIAGS = 0
+var check_due: u64 = 0                     // 0: nothing to check
+var check_rev: u32 = 0
+var check_sheet: 0..=SHEETS = SHEETS
+var check_ok: bool = false                 // the program can be started
+var check_proofs: u32 = 0
+var utf: [FSIZE * 2]u8 = zero
+var utf_n: 0..=FSIZE * 2 = 0
+var main_mod: 0..10 = 3
+
+fn utf_byte(c: u8) {
+    if utf_n + 2 > utf.len { return }
+    if c >= 0x80 {
+        utf[utf_n] = 0xC0 | c >> 6
+        utf[utf_n + 1] = 0x80 | c & 63
+        utf_n += 2
+    } else {
+        utf[utf_n] = c
+        utf_n += 1
+    }
+}
+// While typing, the program is rarely complete: for the name index, the document is read again
+// without the current line, closing the braces still open.
+var patched: bool = false
+var from_disk: bool = false                // extension to install: the saved file, not the open document
+fn load_patched() {
+    utf_n = 0
+    let l = line_of(folios[sh].cur)
+    var depth: 0..=100 = 0
+    var quoted = false
+    var note = false
+    for k in 0..folios[sh].len {
+        let c = leaf[sh][k]
+        if c == '\n' {
+            quoted = false
+            note = false
+        }
+        if k >= line_from(l) and k < line_to(l) { continue }
+        utf_byte(c)
+        if c == '/' and char_at(k + 1) == '/' and not quoted { note = true }
+        if note { continue }
+        if c == '"' and char_at(k - 1) != '\\' { quoted = not quoted }
+        if quoted or char_at(k - 1) == '\'' and char_at(k + 1) == '\'' { continue }
+        if c == '{' { depth = clamp(depth + 1) }
+        if c == '}' { depth = clamp(depth - 1) }
+    }
+    utf_byte('\n')
+    for _ in 0..depth { utf_byte('}') }
+}
+// Text of a file in UTF-8: the open document if there is one, otherwise the disk.
+fn load_source(i: 0..FILES) {
+    utf_n = 0
+    let t = if from_disk { SHEETS } else { sheet_of(i) }
+    if patched and t == sh {
+        load_patched()
+        return
+    }
+    if t < SHEETS { for k in 0..folios[t].len { utf_byte(leaf[t][k]) } } else {
+        let n = fs_read(i) else 0
+        for k in 0..n { utf_byte(io_buf[k]) }
+    }
+}
+fn compile_isolated() -> bool denies all { return compile_program() }
+fn mod_named(s: []u8) -> 0..=10 {
+    for m in 0..mod_n { if bytes_equal(mods[m].name.buf[0..mods[m].name.len], s) { return m } }
+    return 10
+}
+// Position in a UTF-8 source -> position in the document (one byte per character)
+fn doc_pos(at: At) -> Pos {
+    var n: Pos = 0
+    for k in mods[mod_of(at)].at..at { if k < SRC { if bsrc[k] & 0xC0 != 0x80 { n = clamp(n + 1) } } }
+    return n
+}
+var plugged: bool = false                  // the document shown is an extension
+fn any_hooks_in() -> bool {
+    find_hooks(main_mod)
+    return any_hook()
+}
+fn add_imports() {                         // imported files, and those they import
+    var m: 0..=10 = main_mod
+    while m < mod_n and m < 10 {
+        var p: 0..=SRC = mods[m].at
+        let end = min(mods[m].at + mods[m].len, SRC)
+        while p < end and p + 8 < SRC {
+            if bytes_equal(bsrc[p..p + 8], "import \"") {
+                let a: 0..=SRC = clamp(p + 8)
+                var b: 0..=SRC = a
+                while b < end and b < SRC and b >= a {
+                    if bsrc[b] == '"' or bsrc[b] == '\n' { break }
+                    b += 1
+                }
+                if b >= a and b - a <= 24 {
+                    var name_: [24]u8 = zero
+                    for k in 0..b - a { name_[k] = byte_at(a + k) }
+                    if mod_named(name_[0..b - a]) == 10 {
+                        if let i = fs_find(name_[0..b - a]) {
+                            load_source(i)
+                            _ = add_module(name_[0..b - a], utf[0..utf_n])
+                        }
+                    }
+                }
+            }
+            while p < end and p < SRC and bsrc[p] != '\n' { p += 1 }
+            if p < SRC { p += 1 } else { break }
+        }
+        m += 1
+    }
+}
+fn ide_check() {
+    check_pass()
+    if err_n > 0 and not indexed and is_borne(sh) {
+        patched = true
+        check_pass()
+        patched = false
+        check_pass()
+    }
+}
+var indexed: bool = false                  // the last pass was able to collect the names
+fn check_pass() {
+    check_due = 0
+    indexed = false
+    check_rev = rev
+    check_sheet = sh
+    marks_n = 0
+    errors_n = 0
+    check_ok = false
+    check_proofs = 0
+    fact_n = 0
+    if not is_borne(sh) { return }
+    compiler_reset()
+    _ = add_module("std/core.bn", IDE_CORE)
+    _ = add_module("std/canvas.bn", IDE_CANVAS)
+    load_source(folios[sh].file)
+    let plugs_in = module_uses(utf[0..utf_n])
+    if plugs_in { _ = add_module("extension.bn", EXT_LIB) }
+    main_mod = clamp(mod_n)
+    user_at = add_module(files[folios[sh].file].name[0..files[folios[sh].file].name_len], utf[0..utf_n])
+    add_imports()
+    plugged = plugs_in and any_hooks_in()
+    if plugged { add_hooks(module_has_main(main_mod)) }
+    for k in 1..mod_n { parse_module(k, k < main_mod) }
+    var ok = false
+    if err_n == 0 {
+        ok = compile_isolated()
+        if plugged { explain_hooks() }
+        build_known()
+        indexed = true
+    }
+    check_ok = ok
+    check_proofs = proof_n
+    errors_n = err_n
+    for warn_ in 0..2 { for k in 0..diag_n {
+        let d = diags[k]
+        if d.warn != (warn_ == 1) or marks_n >= DIAGS { continue }
+        let q = mod_of(d.at)
+        let a = doc_pos(d.at)
+        marks[marks_n] = Mark(at: a, end: max(doc_pos(d.end), clamp(a + 1, Pos)), line: clamp(line_in(d.at) - 1), warn: d.warn, mod: q, here: q == main_mod, d: k)
+        marks_n += 1
+    } }
+}
+fn tables_fresh() -> bool { return check_rev == rev and check_sheet == sh and check_due == 0 }
+
+// ---------------------------------------------------------------- name index: completion, signatures, definitions
+enum Kn { Local, Func, Global, Type, Builtin, Word, Field, Case }
+struct Known { kind: Kn, n: 0..=24, name: [24]u8, on: 0..=24, of: [24]u8, sn: 0..=84, sig: [84]u8, mod: 0..10, at: Pos, there: bool }
+const KNOWN = 900
+var known: [KNOWN]Known = zero
+var known_n: 0..=KNOWN = 0
+
+fn short_name(mut to: [24]u8, s: Sym) -> 0..=24 {
+    let q = syms[s]
+    if q.len > 24 or q.at + q.len > SRC { return 0 }
+    for i in 0..q.len { to[i] = byte_at(q.at + i) }
+    return q.len
+}
+fn add_known(k: Kn, s: Sym, of: Sym, sig: Text, at: At) {
+    if known_n >= KNOWN or s == 0 { return }
+    var q: Known = zero
+    q.kind = k
+    q.n = short_name(mut q.name, s)
+    if q.n == 0 { return }
+    if of != 0 { q.on = short_name(mut q.of, of) }
+    q.sn = min(sig.len, 84)
+    for i in 0..q.sn { q.sig[i] = sig.buf[i] }
+    if at >= user_at {
+        q.there = true
+        q.mod = mod_of(at)
+        q.at = doc_pos(at)
+    }
+    if k == Kn.Local {                     // a single entry per name and type
+        for j in 0..known_n { if known[j].kind == Kn.Local and known[j].n == q.n {
+            if bytes_equal(known[j].name, q.name) and bytes_equal(known[j].sig, q.sig) { return }
+        } }
+    }
+    known[known_n] = q
+    known_n += 1
+}
+fn head_text(mut t: Text, from: At, stop_: u8) {      // start of a declaration, up to the body
+    for k in from..clamp(from + 200, At) {
+        if k >= SRC { break }
+        if bsrc[k] == '\n' or bsrc[k] == stop_ { break }
+        if bsrc[k] == '/' and byte_at(k + 1) == '/' { break }
+        text_push(mut t, bsrc[k])
+    }
+    while t.len > 0 {
+        if t.buf[t.len - 1] != ' ' { break }
+        t.len -= 1
+    }
+}
+fn inner_rec(t0: Tid) -> Sym {             // structure reached through arrays and options
+    var t = t0
+    for _ in 0..8 {
+        let k = tys[t].k
+        if k == Ty.Struct or k == Ty.Enum { return recs[rec_of(t)].s }
+        if k != Ty.Arr and k != Ty.Slice and k != Ty.Opt { return 0 }
+        t = tys[t].el
+    }
+    return 0
+}
+fn build_known() {
+    known_n = 0
+    for k in reversed 0..seen_n {
+        if funs[insts[min(seen[k].inst, INSTS - 1)].f].lib { continue }
+        var t: Text = zero
+        type_text(mut t, seen[k].t)
+        add_known(Kn.Local, seen[k].s, inner_rec(seen[k].t), t, 0)
+    }
+    index_globals(false)
+    for h in HINTS {
+        var w_: 0..=100 = 0
+        while w_ < h.len and h[w_] != '(' and h[w_] != ' ' and w_ < 100 { w_ += 1 }
+        let s = find_sym(h[0..w_])
+        var t: Text = zero
+        text_str(mut t, h)
+        if s != 0 { add_known(Kn.Builtin, s, 0, t, 0) }
+    }
+    for k in 0..32 {
+        var q: Known = zero
+        q.kind = Kn.Word
+        for c in KEYWORDS[k] { if q.n < 24 {
+            q.name[q.n] = c
+            q.n += 1
+        } }
+        if known_n < KNOWN and q.n > 0 {
+            known[known_n] = q
+            known_n += 1
+        }
+    }
+    index_globals(true)
+}
+fn index_globals(lib: bool) {
+    for s in 1..=sym_n {
+        let g = gsym[s]
+        if g.lib != lib { continue }
+        var t: Text = zero
+        match g.k {
+            G.Fn => {
+                let n = funs[fit(g.i, 0..FUNS) else continue].node
+                head_text(mut t, nds[n].from, '{')
+                add_known(Kn.Func, s, 0, t, nds[n].at)
+            }
+            G.Var => {
+                let v = globs[fit(g.i, 0..GLOBS) else continue]
+                type_text(mut t, v.t)
+                add_known(Kn.Global, s, inner_rec(v.t), t, v.at)
+            }
+            G.Const => {
+                let n = consts_[fit(g.i, 0..600) else continue].node
+                head_text(mut t, nds[n].from, '\n')
+                add_known(Kn.Global, s, 0, t, nds[n].at)
+            }
+            G.Alias => {
+                let n = nds[fit(g.i, 0..NODS) else continue]
+                head_text(mut t, n.from, '\n')
+                add_known(Kn.Type, s, 0, t, n.at)
+            }
+            G.Rec => {
+                let q = recs[fit(g.i, 0..200) else continue]
+                text_str(mut t, if q.many { "enum " } else { "struct " })
+                sym_text(mut t, q.s)
+                add_known(Kn.Type, s, 0, t, nds[q.node].at)
+                for m in q.first..q.first + q.count {
+                    if m >= 2000 { break }
+                    var u: Text = zero
+                    if not q.many { type_text(mut u, membs[m].t) }
+                    add_known(if q.many { Kn.Case } else { Kn.Field }, membs[m].s, q.s, u, nds[q.node].at)
+                }
+            }
+            else => { }
+        }
+    }
+}
+const HINTS: [30]str = ["print(\"text {{value}}\")", "clamp(x): bring x into the expected type", "clamp(x, 0..n): bring x into the range", "wrap(x): keep the low bits", "fit(x) else value: convert, or take the other value", "min(a, b)", "max(a, b)", "abs(x)", "sqrt(x): square root of a float", "int(x): float to integer", "f64(x): integer to float", "f32(x)", "swap(mut t[i], mut t[j])", "copy(mut to, from)", "rotl(x, bits)", "popcount(x)", "clz(x)", "ctz(x)", "text_str(mut t, text)", "format(mut t, \"text {{value}}\")", "write(bytes)", "bool", "str", "u8", "u32", "i32", "i64", "u64", "nat: non-negative integer", "Text: 240-byte buffer"]
+fn find_sym(s: []u8) -> Sym {
+    for k in 1..=sym_n {
+        let q = syms[k]
+        if q.len == s.len and q.at + q.len <= SRC { if bytes_equal(bsrc[q.at..q.at + q.len], s) { return k } }
+    }
+    return 0
+}
+fn known_named(s: []u8) -> 0..=KNOWN {
+    for k in 0..known_n { if bytes_equal(known[k].name[0..known[k].n], s) { return k } }
+    return KNOWN
+}
+
+// ---------------------------------------------------------------- completion
+const COMPS = 60
+var comp: [COMPS]0..KNOWN = zero
+var comp_n: 0..=COMPS = 0
+var comp_sel: 0..COMPS = 0
+var comp_moved: bool = false
+fn word_start(p: Pos) -> Pos {
+    var a = p
+    while a > 0 and is_word(char_at(a - 1)) { a -= 1 }
+    return a
+}
+fn word_end(p: Pos) -> Pos {
+    var b = p
+    while b < FSIZE and is_word(char_at(b)) { b += 1 }
+    return b
+}
+fn complete() {
+    comp_n = 0
+    comp_sel = 0
+    comp_moved = false
+    if not is_borne(sh) { return }
+    let p = folios[sh].cur
+    let a = word_start(p)
+    if a > p { return }
+    let dot_ = a > 0 and char_at(a - 1) == '.' and char_at(a - 2) != '.'
+    if a == p and not dot_ or digit(char_at(a)) { return }
+    let l = line_from(line_of(p))          // not in a comment or a text
+    var quotes: 0..=100000 = 0
+    for k in l..a {
+        if char_at(k) == '/' and char_at(k + 1) == '/' { return }
+        if char_at(k) == '"' { quotes = clamp(quotes + 1) }
+        if (char_at(k) == '{' or char_at(k) == '}') and quotes % 2 == 1 { quotes = clamp(quotes + 1) }
+    }
+    if quotes % 2 == 1 { return }
+    // after a dot: fields of the type of what precedes
+    var owner: [24]u8 = zero
+    var owner_n: 0..=24 = 0
+    var length = false
+    if dot_ {
+        var e: Pos = clamp(a - 1)
+        if char_at(e - 1) == ']' {
+            var depth: 0..=100 = 0
+            while e > 0 {
+                e -= 1
+                if char_at(e) == ']' { depth = clamp(depth + 1) }
+                if char_at(e) == '[' { depth = clamp(depth - 1) }
+                if depth == 0 { break }
+            }
+        }
+        let s = word_start(e)
+        if s >= e or e > FSIZE { return }
+        for k in 0..known_n {
+            let q = known[k]
+            if bytes_equal(q.name[0..q.n], leaf[sh][s..e]) {
+                if q.kind == Kn.Type {
+                    owner = q.name
+                    owner_n = q.n
+                } else if q.on > 0 {
+                    owner = q.of
+                    owner_n = q.on
+                } else if q.sn > 0 { length = q.sig[0] == '[' or q.sig[0] == 's' }
+                if q.on > 0 or q.kind == Kn.Type { break }
+            }
+        }
+        if owner_n == 0 { return }
+    }
+    for k in 0..known_n {
+        let q = known[k]
+        let member_ = q.kind == Kn.Field or q.kind == Kn.Case
+        if member_ != dot_ { continue }
+        if dot_ { if not bytes_equal(q.of[0..q.on], owner[0..owner_n]) { continue } }
+        if q.n < p - a { continue }
+        var same = true
+        for i in 0..p - a { if (q.name[i]) != char_at(a + i) { same = false } }
+        if not same { continue }
+        if q.n == p - a {                  // already written in full
+            comp_n = 0
+            return
+        }
+        var twice = false
+        for c in comp[0..comp_n] { if bytes_equal(known[c].name, q.name) { twice = true } }
+        if comp_n < COMPS and not twice {
+            comp[comp_n] = k
+            comp_n += 1
+        }
+    }
+}
+fn accept() {
+    if comp_sel >= comp_n { return }
+    let q = known[comp[comp_sel]]
+    let p = folios[sh].cur
+    let a = word_start(p)
+    var t: Text = zero
+    for c in q.name[0..q.n] { text_push(mut t, c) }
+    let call = q.kind == Kn.Func or q.kind == Kn.Builtin and q.n < q.sn and (q.sig[q.n]) == '('
+    if call and char_at(p) != '(' { text_push(mut t, '(') }
+    comp_n = 0
+    if a <= p { edit(a, clamp(p - a), t.buf[0..t.len], false) }
+    comp_n = 0
+}
+
+// ---------------------------------------------------------------- what the compiler knows at a place in the text
+var known_fact: Text = zero                // at the caret
+fn src_pos(p: Pos) -> At {                 // document -> source of the main module
+    var n: 0..=FSIZE * 2 = p
+    for k in 0..min(p, folios[sh].len) { if leaf[sh][k] >= 0x80 { n = clamp(n + 1) } }
+    return clamp(mods[main_mod].at + n)
+}
+fn fact_text(p: Pos) -> Text {
+    var t: Text = zero
+    if not tables_fresh() or not is_word(char_at(p)) or digit(char_at(p)) { return t }
+    let a = word_start(p)
+    let b = word_end(p)
+    if a >= b { return t }
+    let at_ = src_pos(a)
+    var best: 0..=FACTS = FACTS
+    for k in 0..fact_n { if facts[k].at == at_ or facts[k].at < at_ and facts[k].end == src_pos(b) { best = k } }
+    if best < FACTS {
+        let f = facts[best]
+        for k in f.at..f.end { if k < SRC { text_push(mut t, bsrc[k]) } }
+        text_str(mut t, ": ")
+        if is_int(f.t) {
+            range_text(mut t, f.lo, f.hi)
+            if f.on {
+                text_str(mut t, "   proven ")
+                for k in f.at..f.end { if k < SRC { text_push(mut t, bsrc[k]) } }
+                text_str(mut t, if f.d == -1 { " < " } else { " ≤ " })
+                sym_text(mut t, f.rel)
+                if f.sub != 0 {
+                    text_str(mut t, ".")
+                    sym_text(mut t, f.sub)
+                }
+                if f.d < -1 { format(mut t, " − {0 - f.d}") }
+                if f.d > 0 { format(mut t, " + {f.d}") }
+            }
+        } else { type_text(mut t, f.t) }
+        return t
+    }
+    let k = known_named(leaf[sh][a..b])
+    if k < KNOWN { if known[k].sn > 0 {
+        if known[k].kind == Kn.Local or known[k].kind == Kn.Field or known[k].kind == Kn.Global and known[k].on > 0 {
+            for c in known[k].name[0..known[k].n] { text_push(mut t, c) }
+            text_str(mut t, ": ")
+        }
+        for c in known[k].sig[0..known[k].sn] { text_push(mut t, c) }
+    } }
+    return t
+}
+
+// ---------------------------------------------------------------- suggested fixes
+fn has_fix(m: Mark) -> bool { return m.here and diags[m.d].fix != Fix.No and tables_fresh() }
+fn fix_name(f: Fix) -> str {
+    return match f {
+        Fix.Clamp => "Bound with clamp"
+        Fix.ElseZero => "Add `else 0`"
+        Fix.Ignore => "Ignore with _ ="
+        Fix.Mut => "Add mut"
+        Fix.Drop => "Remove this else"
+        Fix.Rename => "Fix the name"
+        Fix.No => ""
+    }
+}
+fn apply_fix(m: Mark) {
+    if not has_fix(m) { return }
+    let d = diags[m.d]
+    var t: Text = zero
+    let n = max(m.end - m.at, 0)
+    match d.fix {
+        Fix.Clamp => {
+            if n > 200 { return }
+            text_str(mut t, "clamp(")
+            for k in m.at..m.end { text_push(mut t, char_at(k)) }
+            text_str(mut t, ")")
+            edit(m.at, clamp(n), t.buf[0..t.len], false)
+        }
+        Fix.ElseZero => edit(m.end, 0, " else 0", false)
+        Fix.Ignore => edit(m.at, 0, "_ = ", false)
+        Fix.Mut => edit(m.at, 0, "mut ", false)
+        Fix.Drop => {
+            var a = m.at
+            while a > 0 and char_at(a - 1) == ' ' { a -= 1 }
+            if m.end >= a { edit(a, clamp(m.end - a), "", false) }
+        }
+        Fix.Rename => {
+            sym_text(mut t, d.word)
+            edit(m.at, clamp(n), t.buf[0..t.len], false)
+        }
+        Fix.No => { }
+    }
+    check_due = ticks
+}
+
+// ---------------------------------------------------------------- automatic layout
+var tidy_: [FSIZE]u8 = zero
+fn tidy_up() {
+    var n: Pos = 0
+    var depth: 0..=100 = 0
+    var over = false
+    for l in 0..line_n {
+        if l > FSIZE { break }
+        let to = line_to(l)
+        var p = line_from(l)
+        while p < to and p < FSIZE and char_at(p) == ' ' { p += 1 }
+        var e = to
+        while e > p and char_at(e - 1) == ' ' { e -= 1 }
+        var opens: -400..=400 = 0
+        var closing: 0..=100 = 0
+        var quoted = false
+        var first = true
+        for k in p..e {
+            let c = char_at(k)
+            if c == '/' and char_at(k + 1) == '/' and not quoted { break }
+            if c == '"' and char_at(k - 1) != '\\' { quoted = not quoted }
+            if quoted { continue }
+            if c == '\'' and char_at(k + 2) == '\'' and char_at(k + 1) != 0 { continue }
+            if char_at(k - 1) == '\'' and char_at(k + 1) == '\'' { continue }
+            if c == '{' or c == '(' or c == '[' { opens = clamp(opens + 1) }
+            if c == '}' or c == ')' or c == ']' {
+                opens = clamp(opens - 1)
+                if first { closing = clamp(closing + 1) }
+            } else if c != ' ' { first = false }
+        }
+        if e > p { for _ in 0..clamp(depth - closing, 0..=24) * 4 { if n < FSIZE {
+            tidy_[n] = ' '
+            n += 1
+        } else { over = true } } }
+        for k in p..e { if n < FSIZE {
+            tidy_[n] = char_at(k)
+            n += 1
+        } else { over = true } }
+        if l + 1 < line_n { if n < FSIZE {
+            tidy_[n] = '\n'
+            n += 1
+        } else { over = true } }
+        depth = clamp(depth + opens)
+    }
+    if over { return }
+    if n == folios[sh].len { if bytes_equal(tidy_[0..n], leaf[sh][0..n]) { return } }
+    let l = line_of(folios[sh].cur)
+    edit(0, folios[sh].len, tidy_[0..n], false)
+    folios[sh].cur = line_to(l)
+    folios[sh].anchor = folios[sh].cur
+    show_cursor()
+}
+
+// ---------------------------------------------------------------- text drawn on the program's canvas
+struct Mono { glyph_: u32, size: 0..=4 }
+fn mono_glyph(t: Text, i: nat) -> Mono {
+    let d = decode(t.buf[0..t.len], i)
+    return Mono(glyph_: d.glyph, size: d.size)
+}
+fn draw_mono(x: i32, y: i32, g: u32, c: u32) {
+    let start = GLYPHS + min(g, GLYPHS - 1) * MONO_W * MONO_H
+    for j in 0..MONO_H { for i in 0..MONO_W {
+        let a = F_MONO[start + j * MONO_W + i]
+        let sx = x + i - 1
+        let sy = y + j
+        if a > 0 and 0 <= sx < VW and 0 <= sy < VH { vcanvas[sy][sx] = mix(vcanvas[sy][sx], 0xFF000000 | c, a) }
+    } }
+}

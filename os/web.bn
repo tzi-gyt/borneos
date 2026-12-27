@@ -1,0 +1,1378 @@
+// BorneOS: the browser. Interface, loading, internal pages.
+const TOOL = 46
+const FOOT = 22
+const MAIN = 1                             // request of the page; 2.. : resources
+const DOC_DATA = embed("docs.bin")
+
+enum Phase { Idle, Loading, Styles, Shown }
+struct Visit { url: Url, scroll: i32 }
+struct Job { kind: 0..=2, index: 0..=IMGS }
+struct Stats { scripts: u32, third: u32, cookies: u32, requests: u32, stripped: u32, bytes_in: u64, bytes_out: u64 }
+
+var phase: Phase = Phase.Idle
+var page: Url = zero
+var base_url: Url = zero
+var visits: [40]Visit = zero
+var visit_n: 0..=40 = 0
+var visit_at: 0..40 = 0
+var scroll: i32 = 0
+var view_w: 100..=2000 = 1000
+var view_h: 0..=2000 = 500
+var jobs: [FETCHES]Job = zero
+var sheets: [24]NodeId = zero              // style sheets to load
+var sheet_n: 0..=24 = 0
+var sheet_next: 0..=24 = 0
+var sheets_left: 0..=24 = 0
+var began: u64 = 0
+var shown_ms: u32 = 0
+var again_at: u64 = 0                      // next layout, 0: none
+var page_error: Why = Why.None
+var safe_site: bool = false
+var before: Stats = zero                   // counters at the start of the page
+var third_blocked: u32 = 0
+var web_title: Text = zero
+
+var bar: [400]u8 = zero                    // address bar, Latin-1
+var bar_n: 0..=400 = 0
+var bar_on: bool = true
+var focus: 0..=FIELDS = FIELDS             // page field being typed in
+var hover: NodeId = 0
+var grab_bar: bool = false
+var later: [400]u8 = zero
+var later_n: 0..=400 = 0
+
+// ================================================================ writing the internal pages
+var pg: [400000]u8 = zero
+var pg_n: 0..=400000 = 0
+fn w(s: []u8) { for c in s { if pg_n < 400000 {
+    pg[pg_n] = c
+    pg_n += 1
+} } }
+fn wt(t: Text) { w(t.buf[0..t.len]) }
+fn wsafe(s: []u8) {
+    for c in s {
+        if c == '<' { w("&lt;") } else if c == '&' { w("&amp;") } else if c == '"' { w("&quot;") } else {
+            var one: [1]u8 = zero
+            one[0] = c
+            w(one)
+        }
+    }
+}
+fn wnum(v: u64) {
+    var t: Text = zero
+    text_nat(mut t, v)
+    wt(t)
+}
+const PAGE_CSS = embed("page.css")
+
+fn query_part(u: Url, mut out: [400]u8) -> 0..=400 {   // value of q=, decoded
+    var n: 0..=400 = 0
+    var i: nat = 0
+    while i + 1 < u.path_len and i + 1 < 2048 and not (u.path[i] == 'q' and u.path[i + 1] == '=') { i += 1 }
+    i = clamp(i + 2)
+    while i < u.path_len and i < 2048 and n < 400 {
+        let c = u.path[i]
+        if c == '&' { break }
+        if c == '%' {
+            let a = hexv(u.path[i + 1] else '0') & 15
+            let b = hexv(u.path[i + 2] else '0') & 15
+            out[n] = a << 4 | b
+            i += 3
+        } else {
+            out[n] = if c == '+' { ' ' } else { c }
+            i += 1
+        }
+        n += 1
+    }
+    return n
+}
+fn walpha(q: []u8) {                                   // encodes for an address
+    for c in q {
+        if is_alnum(c) or c == '-' or c == '.' or c == '_' {
+            var one: [1]u8 = zero
+            one[0] = c
+            w(one)
+        } else if c == ' ' { w("+") } else {
+            var h: [3]u8 = zero
+            h[0] = '%'
+            h[1] = hexit(c >> 4)
+            h[2] = hexit(c & 15)
+            w(h)
+        }
+    }
+}
+var cycles0: u64 = 0
+var ticks0: u64 = 0
+fn page_home() {
+    w("<title>Home</title>")
+    w(PAGE_CSS)
+    w("<div style='text-align:center;padding-top:70px'><h1>Borne</h1><p class=n style='text-align:center;max-width:none'>Search here, without sending anything to anyone.</p><form action='borne:search' style='margin:22px 0 26px'><input name=q style='width:460px' placeholder='Words, or an address'> <input type=submit value='Search'></form>")
+    w("<p style='text-align:center;max-width:none'><a class='b g' href='borne:doc/0'>Help</a><a class='b g' href='borne:doc/1'>Privacy</a><a class='b g' href='borne:doc/2'>Security</a><a class='b g' href='borne:doc/4'>Learn Borne</a></p><p class=n style='text-align:center;max-width:none'>")
+    wnum(doc_n)
+    w(" documents in the local index. Nothing is written to disk; closing the window erases everything.</p></div>")
+}
+fn page_search(q: []u8) {
+    let t0 = cycles()
+    search(q)
+    w("<title>Search</title>")
+    w(PAGE_CSS)
+    w("<form action='borne:search'><input name=q style='width:460px' value=\"")
+    wsafe(q)
+    w("\"> <input type=submit value='Search'></form><p class=n>")
+    wnum(found_n)
+    w(" result(s) on this machine, in ")
+    let per_ms = max(clamp(cycles() - cycles0, u64) / clamp((ticks - ticks0) * 10, 1..=1000000000000), 1)     // measured rate of the processor
+    let us = clamp(cycles() - t0, 0..=1000000000000) * 1000 / per_ms
+    wnum(us / 1000)
+    w(".")
+    wnum(us / 100 % 10)
+    w(" ms. Nothing was sent.</p>")
+    for i in 0..found_n {
+        let d = found[i].doc
+        w("<div class=r><a href=\"")
+        wsafe(docs[d].url[0..docs[d].url_len])
+        w("\">")
+        wsafe(docs[d].title[0..docs[d].title_len])
+        w("</a><br><span class=k>")
+        w(match docs[d].source {
+            Source.Manual => "documentation"
+            Source.File => "a file on this machine"
+            Source.Web => "a page seen during this session"
+            Source.Dead => ""
+        })
+        w("</span><br>")
+        snippet(d, q)
+        w("</div>")
+    }
+    w("<div class=c><b>Search the web</b><p class=n>These words will be sent to the service you choose, without cookies or identifiers.</p><a class=b href='https://html.duckduckgo.com/html/?q=")
+    walpha(q)
+    w("'>DuckDuckGo</a><a class='b g' href='https://www.mojeek.com/search?q=")
+    walpha(q)
+    w("'>Mojeek</a><a class='b g' href='https://en.wikipedia.org/w/index.php?search=")
+    walpha(q)
+    w("'>Wikipedia</a></div>")
+}
+fn snippet(d: 0..DOCS, q: []u8) {
+    let s = docs[d].at
+    let e = min(s + docs[d].len, CORPUS)
+    let hit = best_place(d, q)
+    var a: nat = max(hit - 50, s)
+    while a > s and a < e and corpus[a] != ' ' { a -= 1 }
+    let b = min(a + 230, e)
+    if a > s { w("… ") }
+    var i: nat = a
+    while i < b {
+        let t = token(corpus[0..b], i)
+        var mark = false
+        var k = 0
+        while k < q.len {
+            let u = token(q, k)
+            if u.size > 0 and u.hash == t.hash { mark = true }
+            k = max(u.end, k + 1)
+        }
+        let z = min(max(t.end, i + 1), b)
+        if mark and t.size > 0 { w("<b>") }
+        if docs[d].source == Source.Manual { w(corpus[i..z]) } else { wsafe(corpus[i..z]) }     // the documentation is already HTML
+        if mark and t.size > 0 { w("</b>") }
+        i = z
+    }
+    if b < e { w(" …") }
+}
+fn manual_page(k: nat) -> bool {
+    var at: nat = 0
+    var n = 0
+    while at + 6 < DOC_DATA.len {
+        let tl = DOC_DATA[at] | DOC_DATA[at + 1] << 8
+        let t = at + 2
+        let h = t + tl
+        let hl = (DOC_DATA[h] else 0) | (DOC_DATA[h + 1] else 0) << 8 | (DOC_DATA[h + 2] else 0) << 16
+        let b = h + 4
+        if b + hl > DOC_DATA.len { return false }
+        if n == k {
+            w("<title>")
+            w(DOC_DATA[t..h])
+            w("</title>")
+            w(PAGE_CSS)
+            w("<h1>")
+            w(DOC_DATA[t..h])
+            w("</h1>")
+            w(DOC_DATA[b..b + hl])
+            return true
+        }
+        n = clamp(n + 1)
+        at = b + hl
+    }
+    return false
+}
+fn web_setup() {                                       // indexes the documentation at startup
+    html_setup()
+    cycles0 = cycles()
+    ticks0 = ticks
+    var at: nat = 0
+    var n: u32 = 0
+    while at + 6 < DOC_DATA.len and n < DOCS {
+        let tl = DOC_DATA[at] | DOC_DATA[at + 1] << 8
+        let t = at + 2
+        let h = t + tl
+        let hl = (DOC_DATA[h] else 0) | (DOC_DATA[h + 1] else 0) << 8 | (DOC_DATA[h + 2] else 0) << 16
+        let b = h + 4
+        if b + hl > DOC_DATA.len { break }
+        var u: Text = zero
+        format(mut u, "borne:doc/{n}")
+        index_add(Source.Manual, u.buf[0..u.len], DOC_DATA[t..h], DOC_DATA[b..b + hl], true)
+        n += 1
+        at = b + hl
+    }
+    manual_n = doc_n
+    manual_corpus = corpus_n
+}
+fn index_files() {                                     // the user's files, read again at each search
+    for i in 0..FILES {
+        let f = files[i]
+        if not f.used { continue }
+        var u: Text = zero
+        text_str(mut u, "borne:file/")
+        for c in f.name[0..f.name_len] { if is_alnum(c) or c == '.' or c == '-' or c == '_' { text_push(mut u, c) } }
+        let n = fs_read(i) else continue
+        pg_n = 0                                       // conversion Latin-1 -> UTF-8
+        for c in io_buf[0..n] { wlatin(c) }
+        index_add(Source.File, u.buf[0..u.len], f.name[0..f.name_len], pg[0..pg_n], false)
+    }
+    pg_n = 0
+}
+fn wlatin(c: u8) {
+    var two_: [2]u8 = zero
+    if c < 128 {
+        two_[0] = c
+        w(two_[0..1])
+    } else {
+        two_[0] = 0xC0 | c >> 6
+        two_[1] = 0x80 | c & 63
+        w(two_)
+    }
+}
+fn page_file(name: []u8) {
+    w("<title>File</title>")
+    w(PAGE_CSS)
+    for i in 0..FILES {
+        let f = files[i]
+        if f.used and bytes_equal(f.name[0..f.name_len], name) {
+            w("<h1>")
+            wsafe(name)
+            w("</h1><p class=n>File on this machine</p><pre>")
+            let n = fs_open(i) else 0
+            for c in io_buf[0..n] { if c == '<' { w("&lt;") } else if c == '&' { w("&amp;") } else { wlatin(c) } }
+            w("</pre>")
+            return
+        }
+    }
+    w("<h1>File not found</h1>")
+}
+fn page_shield() {
+    w("<title>Shield</title>")
+    w(PAGE_CSS)
+    w("<h1>Shield</h1><p class=n>Since the browser was opened.</p><table>")
+    row("Cookies refused", cookies_refused)
+    row("Scripts not run", clamp(total_scripts + scripts_blocked))
+    row("Content from other sites blocked", clamp(total_third + third_blocked))
+    row("Tracking parameters removed", stripped)
+    row("Requests sent by pages", requests_sent)
+    row("Unsolicited packets ignored", clamp(dropped))
+    w("</table><p>Encrypted DNS: <b>")
+    w(if dns_service == 0 { "Quad9</b>, over TLS. <a href='borne:dns/1'>Switch to Cloudflare</a>" } else { "Cloudflare</b>, over HTTPS. <a href='borne:dns/0'>Back to Quad9</a>" })
+    w("</p><div class=c><b>What sites receive from you</b><p>The address of the requested page and <code>Mozilla/5.0 (compatible; Borne/0.1)</code>, the same for everyone. Nothing else, apart from your IP address, which is needed to receive the reply.</p></div><p><a class=b href='borne:forget'>Forget everything now</a><a class='b g' href='borne:doc/1'>How it works</a></p>")
+}
+fn row(name: str, v: u32) {
+    w("<tr><td>")
+    w(name)
+    w("</td><td class=v>")
+    wnum(v)
+    w("</td></tr>")
+}
+fn page_failure() {
+    w("<title>Page not shown</title>")
+    w(PAGE_CSS)
+    w("<h1>")
+    w(if page_error == Why.NotSecure { "Connection refused" } else { "Page not shown" })
+    w("</h1><p>")
+    w(why_text(page_error))
+    w("</p>")
+    if page_error == Why.NotSecure {
+        w("<div class=c><p class=x>")
+        w(tls_text(fetches[MAIN].tls_error))
+        w("</p>")
+        if fetches[MAIN].tls_error == TlsError.BadCertificate {
+            w("<p>Detail: ")
+            w(trust_text(fetches[MAIN].trust))
+            w(".</p>")
+        }
+        w("<p class=n>Someone may be trying to impersonate <b>")
+        let u = copy(fetches[MAIN].url)
+        wsafe(u.host[0..u.host_len])
+        w("</b>, or the site is misconfigured. Borne offers no way to ignore this warning.</p></div>")
+    }
+    if page_error == Why.NoDns {
+        w("<div class=c><b>Nothing was requested in the clear.</b><p>You can try another encrypted service, until the browser is closed. It will see the names of the sites you open, like any DNS.</p>")
+        w(if dns_service == 0 { "<a class=b href='borne:dns/1'>Use Cloudflare</a>" } else { "<a class=b href='borne:dns/0'>Back to Quad9</a>" })
+        w("</div>")
+    }
+    w("<p><a class=b href='borne:home'>Home</a></p>")
+}
+
+// ================================================================ navigation
+var total_scripts: u32 = 0
+var total_third: u32 = 0
+
+fn set_bar() {
+    bar_n = 0
+    if page.local {
+        if bytes_equal(page.path[0..page.path_len], "home") { return }
+        if starts_with(page.path[0..page.path_len], "search") {      // the words, as they were typed
+            var q: [400]u8 = zero
+            let m = query_part(page, mut q)
+            var i: nat = 0
+            while i < m {
+                if q[i] & 0xFC == 0xC0 and i + 1 < m {
+                    bar_push((q[i] & 3) << 6 | q[i + 1] & 63)
+                    i += 1
+                } else { bar_push(q[i]) }
+                i += 1
+            }
+            return
+        }
+        for c in "borne:" { bar_push(c) }
+    } else {
+        for c in "https://" { bar_push(c) }
+        for c in page.host[0..page.host_len] { bar_push(c) }
+    }
+    for i in 0..page.path_len { bar_push(page.path[i]) }
+}
+fn bar_push(c: u8) {
+    if bar_n < 400 {
+        bar[bar_n] = c
+        bar_n += 1
+    }
+}
+fn stop_jobs() {
+    for f in 1..FETCHES {
+        fetch_clear(f)
+        jobs[f] = zero
+    }
+    sheet_n = 0
+    sheet_next = 0
+    sheets_left = 0
+}
+fn web_go(u: Url, remember: bool) {
+    stop_jobs()
+    if visit_n > 0 { visits[visit_at].scroll = scroll }
+    if remember {
+        if visit_n > 0 and visit_at < 39 { visit_n = visit_at + 1 }
+        if visit_n >= 40 {
+            for i in 1..40 { visits[i - 1] = copy(visits[i]) }
+            visit_n = 39
+        }
+        if visit_n < 40 {
+            visits[visit_n] = Visit(url: u, scroll: 0)
+            visit_at = visit_n
+            visit_n += 1
+        }
+    }
+    page = u
+    began = ticks
+    page_error = Why.None
+    safe_site = false
+    focus = FIELDS
+    hover = 0
+    toggled_n = 0
+    set_bar()
+    if u.local {
+        local_page(u)
+        return
+    }
+    phase = Phase.Loading
+    bar_on = false
+    fetch_start(MAIN, u)
+    refresh(App.Web)
+}
+fn go_text(s: []u8) {
+    var u: Url = zero
+    let none_: Url = zero
+    if url_resolve(none_, s, mut u) { web_go(u, true) }
+}
+fn local_page(u: Url) {
+    pg_n = 0
+    let n = u.path_len
+    if starts_with(u.path[0..n], "search") {
+        var q: [400]u8 = zero
+        let m = query_part(u, mut q)
+        if looks_like_site(q[0..m]) {                  // an address typed in the search box: followed on the next round
+            later = q
+            later_n = m
+            return
+        }
+        index_files()
+        page_search(q[0..m])
+    } else if starts_with(u.path[0..n], "doc/") {
+        if n > 4 { if not manual_page(clamp(parse_int(u.path[4..n]) else 0)) { page_home() } }
+    } else if starts_with(u.path[0..n], "file/") { if n >= 5 { page_file(u.path[5..n]) } } else if starts_with(u.path[0..n], "shield") { page_shield() } else if starts_with(u.path[0..n], "dns/") {
+        dns_service = if n > 4 and u.path[4] == '1' { 1 } else { 0 }
+        dns_turn = 0
+        net_forget()
+        bar_n = 0
+        page_home()
+        bar_on = true
+    } else if starts_with(u.path[0..n], "forget") {
+        web_forget()
+        page_home()
+    } else {
+        page_home()
+        bar_on = true
+    }
+    open_document(true)
+}
+var own_doc: bool = true                   // was the displayed document written by BorneOS?
+fn open_document(internal: bool) {
+    own_doc = internal
+    total_scripts = clamp(total_scripts + scripts_blocked)
+    total_third = clamp(total_third + third_blocked)
+    third_blocked = 0
+    html_clear()
+    if internal { html_parse(pg[0..pg_n], false) }
+    prepare()
+    finish_page()
+}
+fn looks_like_site(s: []u8) -> bool {
+    var dot = false
+    for i in 0..s.len {
+        if s[i] == ' ' { return false }
+        if s[i] == '/' and dot { return true }
+        if s[i] == '.' and i > 0 and i + 2 < s.len { dot = true }
+    }
+    return dot or starts_with(s, "https://") or starts_with(s, "http://") or starts_with(s, "borne:")
+}
+fn go_address(s: []u8) {
+    pg_n = 0
+    if not (starts_with(s, "https:") or starts_with(s, "http:") or starts_with(s, "borne:")) { w("https://") }
+    w(s)
+    var u: Url = zero
+    let none_: Url = zero
+    if url_resolve(none_, pg[0..pg_n], mut u) and (u.local and u.path_len < 200 or not u.local) {
+        web_go(u, true)
+    } else {
+        page_error = Why.BadAddress
+        failure()
+    }
+}
+fn failure() {
+    stop_failure_jobs()
+    pg_n = 0
+    page_failure()
+    open_document(true)
+}
+fn stop_failure_jobs() {
+    for f in 2..FETCHES {
+        fetch_clear(f)
+        jobs[f] = zero
+    }
+    sheet_n = 0
+    sheet_next = 0
+    sheets_left = 0
+}
+fn bar_enter() {
+    if bar_n == 0 { return }
+    var s: [800]u8 = zero                              // Latin-1 -> UTF-8
+    var n: 0..=800 = 0
+    for c in bar[0..bar_n] {
+        if n < 798 {
+            if c < 128 {
+                s[n] = c
+                n += 1
+            } else {
+                s[n] = 0xC0 | c >> 6
+                s[n + 1] = 0x80 | c & 63
+                n += 2
+            }
+        }
+    }
+    bar_on = false
+    if looks_like_site(s[0..n]) { go_address(s[0..n]) } else {
+        pg_n = 0
+        w("borne:search?q=")
+        walpha(s[0..n])
+        go_page_text()
+    }
+}
+fn go_page_text() {
+    var u: Url = zero
+    let none_: Url = zero
+    if url_resolve(none_, pg[0..pg_n], mut u) { web_go(u, true) }
+}
+fn go_back(step: -1..=1) {
+    let k = visit_at + step
+    if visit_n == 0 or k < 0 or k >= visit_n or k >= 40 { return }
+    visits[visit_at].scroll = scroll
+    let keep = visits[k].scroll
+    visit_at = k
+    web_go(copy(visits[k].url), false)
+    scroll = keep
+}
+
+// ================================================================ preparing a document
+fn attr_text(n: NodeId, a: Attr, mut out: [2048]u8) -> 0..=2048 {
+    let i = attr_find(n, a)
+    if i >= ATTRS { return 0 }
+    var k: 0..=2048 = 0
+    for z in attrs[i].at..attrs[i].at + attrs[i].len { if k < 2048 {
+        out[k] = txt[z] else 0
+        k += 1
+    } }
+    return k
+}
+fn resolve_attr(n: NodeId, a: Attr, mut u: Url) -> bool {
+    var t: [2048]u8 = zero
+    let k = attr_text(n, a, mut t)
+    if k == 0 { return false }
+    if not url_resolve(base_url, t[0..k], mut u) { return false }
+    return own_doc or not u.local                      // a site may not open the internal pages
+}
+fn prepare() {
+    base_url = page
+    img_n = 0
+    pixel_n = 0
+    field_n = 0
+    sheet_n = 0
+    sheet_next = 0
+    sheets_left = 0
+    for i in 1..=node_n {
+        let t = nodes[i].tag
+        if t == T_BASE {
+            var u: Url = zero
+            if resolve_attr(i, Attr.Href, mut u) and not u.local { base_url = u }
+        }
+        if t == T_LINK and attr_is(i, Attr.Rel, "stylesheet") and not page.local {
+            var u: Url = zero
+            if resolve_attr(i, Attr.Href, mut u) and not u.local and not attr_is(i, Attr.Media, "print") {
+                if same_site(u, page) {
+                    if sheet_n < 24 {
+                        sheets[sheet_n] = i
+                        sheet_n += 1
+                        sheets_left = clamp(sheets_left + 1)
+                    }
+                } else { third_blocked = clamp(third_blocked + 1) }
+            }
+        }
+        if t == T_IMG and img_n < IMGS and not page.local {
+            var u: Url = zero
+            let tiny = has_attr(i, Attr.Width) and attr_int(i, Attr.Width) <= 2 or has_attr(i, Attr.Height) and attr_int(i, Attr.Height) <= 2
+            var st = ImgState.Failed
+            if resolve_attr(i, Attr.Src, mut u) and not u.local {
+                if same_site(u, page) and not tiny { st = ImgState.Wanted } else {
+                    st = if tiny { ImgState.Failed } else { ImgState.ThirdParty }
+                    third_blocked = clamp(third_blocked + 1)
+                }
+            }
+            imgs[img_n] = Img(node: i, state: st, w: 0, h: 0, at: 0, pw: 0, ph: 0)
+            img_n += 1
+        }
+        if (t == T_INPUT or t == T_TEXTAREA) and field_n < FIELDS and not attr_is(i, Attr.Type, "hidden") {
+            fields[field_n] = zero
+            fields[field_n].node = i
+            fields[field_n].checked = has_attr(i, Attr.Checked)
+            var v: [2048]u8 = zero
+            let k = attr_text(i, Attr.Value, mut v)
+            for z in 0..min(k, 128) { fields[field_n].value[z] = v[z] }
+            fields[field_n].len = clamp(k)
+            field_n += 1
+        }
+    }
+    web_title = zero
+    let g = wins[App.Web.index]
+    if g.open { damage_win(App.Web.index) }
+    for k in title_at..title_at + title_len { if web_title.len < 90 { text_push(mut web_title, if is_space(txt[k] else 32) { ' ' } else { txt[k] else 32 }) } }
+}
+var img_item: [IMGS]0..=ITEMS = zero       // where each image is placed
+fn relayout() {
+    css_parse(view_w)
+    style_page()
+    layout_page(view_w)
+    for i in 0..IMGS { img_item[i] = ITEMS }
+    var k: 0..=IMGS = 0
+    for i in 0..item_n { if items[i].kind == ItemKind.Image or items[i].kind == ItemKind.Blocked {
+        k = img_of(items[i].node)
+        if k < IMGS { img_item[k] = i }
+    } }
+    clamp_scroll()
+    again_at = 0
+    refresh(App.Web)
+}
+fn clamp_scroll() { scroll = max(min(scroll, max(page_h - view_h, 0)), 0) }
+fn finish_page() {
+    phase = Phase.Shown
+    scroll = 0
+    relayout()
+    if page.frag != 0 { jump_to(page.frag) }
+    shown_ms = clamp((ticks - began) * 10)
+}
+fn jump_to(id: u32) {
+    for i in 0..item_n {
+        var n = items[i].node
+        for _ in 0..6 {
+            if n != 0 { if nodes[n].id == id {
+                scroll = clamp(items[i].y - 10)
+                clamp_scroll()
+                return
+            } }
+            n = nodes[n].parent
+        }
+    }
+}
+fn web_forget() {
+    stop_jobs()
+    net_forget()
+    index_forget()
+    html_clear()
+    css_clear()
+    wipe(mut txt)
+    wipe(mut css_src)
+    wipe(mut pixels)
+    wipe(mut raw)
+    wipe(mut packed)
+    wipe(mut visits)
+    wipe(mut pg)
+    wipe(mut fields)
+    wipe(mut bar)
+    wipe(mut ask)
+    wipe(mut feed)
+    wipe(mut got)
+    item_n = 0
+    img_n = 0
+    field_n = 0
+    visit_n = 0
+    visit_at = 0
+    bar_n = 0
+    pixel_n = 0
+    web_title = zero
+    total_scripts = 0
+    total_third = 0
+    third_blocked = 0
+    cookies_refused = 0
+    requests_sent = 0
+    stripped = 0
+    dns_service = 0
+    dns_turn = 0
+}
+fn web_open() { if visit_n == 0 { go_text("borne:home") } }
+
+// ================================================================ loading
+fn web_poll() {
+    http_poll()
+    if not wins[App.Web.index].open { return }
+    if later_n > 0 {
+        let n = later_n
+        later_n = 0
+        let q = later
+        go_address(q[0..n])
+    }
+    let st = fetches[MAIN].state
+    if phase == Phase.Loading {
+        if st == Fs.Failed {
+            page_error = fetches[MAIN].why
+            phase = Phase.Shown
+            failure()
+        } else if st == Fs.Done { arrived() }
+    }
+    resources()
+    if phase == Phase.Styles and (sheets_left == 0 or ticks > began + 400 and ticks > again_at) { finish_page() }
+    if phase == Phase.Shown and again_at != 0 and ticks >= again_at { relayout() }
+    if (phase == Phase.Loading or phase == Phase.Styles) and ticks % 8 == 0 { damage_tools() }
+}
+fn arrived() {
+    page = fetches[MAIN].url
+    if visit_n > 0 { visits[visit_at].url = page }
+    set_bar()
+    safe_site = true
+    total_scripts = clamp(total_scripts + scripts_blocked)
+    total_third = clamp(total_third + third_blocked)
+    scripts_blocked = 0
+    third_blocked = 0
+    let k = fetches[MAIN].kind
+    if k == Kind.Png or k == Kind.Jpeg {               // image alone
+        pg_n = 0
+        w("<title>Image</title><body style='background:#10212a;text-align:center;padding:16px'><img src=\"https://")
+        wsafe(page.host[0..page.host_len])
+        wsafe(page.path[0..page.path_len])
+        w("\">")
+        open_document(true)
+        fetches[MAIN].state = Fs.Idle
+        return
+    }
+    if k == Kind.Other or k == Kind.Css {
+        page_error = Why.None
+        pg_n = 0
+        w(PAGE_CSS)
+        w("<h1>Document cannot be shown</h1><p>This link leads to a file Borne cannot display. It was not saved.</p>")
+        open_document(true)
+        fetches[MAIN].state = Fs.Idle
+        return
+    }
+    let n = body_plain(MAIN)
+    if n == 0 and fetches[MAIN].body_len > 0 {         // damaged or malicious archive
+        fetches[MAIN].state = Fs.Idle
+        page_error = Why.TooBig
+        phase = Phase.Shown
+        failure()
+        return
+    }
+    own_doc = false
+    html_clear()
+    if k == Kind.Text {
+        need_body()
+        let pre = new_node(T_PRE, body_id)
+        let t = new_node(T_TEXT, pre)
+        let at = txt_n
+        store_text(plain[0..n], fetches[MAIN].latin1, true)
+        if t != 0 {
+            nodes[t].at = at
+            nodes[t].len = clamp(txt_n - at)
+        }
+    } else { html_parse(plain[0..n], fetches[MAIN].latin1) }
+    prepare()
+    fetches[MAIN].state = Fs.Idle
+    phase = Phase.Styles
+    again_at = clamp(ticks + 150)
+    remember_page()
+}
+// Adds the page to the local index, in memory only.
+fn remember_page() {
+    pg_n = 0
+    var n: NodeId = 1
+    while n != 0 {
+        let t = nodes[n].tag
+        if t == T_TEXT {
+            let e = min(nodes[n].at + nodes[n].len, TXT)
+            if nodes[n].at <= e { w(txt[nodes[n].at..e]) }
+            w(" ")
+        }
+        n = after(n, 1, t == T_STYLE or t == T_SCRIPT or t == T_TITLE or t == T_SVG)
+    }
+    var u: [320]u8 = zero
+    for i in 0..min(bar_n, 320) { u[i] = bar[i] }
+    let title = if web_title.len > 0 { copy(web_title) } else { bar_text() }
+    if pg_n > 40 { index_add(Source.Web, u[0..min(bar_n, 320)], title.buf[0..title.len], pg[0..pg_n], false) }
+}
+fn bar_text() -> Text {
+    var t: Text = zero
+    for i in 0..min(bar_n, 100) { text_push(mut t, bar[i]) }
+    return t
+}
+fn resources() {
+    if phase == Phase.Loading { return }
+    for f in 2..FETCHES {
+        let s = fetches[f].state
+        if jobs[f].kind != 0 and (s == Fs.Done or s == Fs.Failed) {
+            deliver(f, s == Fs.Done)
+            jobs[f] = zero
+            fetches[f].state = Fs.Idle
+        }
+        if jobs[f].kind == 0 and fetches[f].state == Fs.Idle { assign(f) }
+    }
+}
+fn assign(f: 2..FETCHES) {
+    var u: Url = zero
+    if sheet_next < sheet_n {
+        let n = sheets[sheet_next]
+        let order_ = sheet_next
+        sheet_next = clamp(sheet_next + 1)
+        if resolve_attr(n, Attr.Href, mut u) {
+            jobs[f] = Job(kind: 1, index: order_)
+            fetch_start(f, u)
+        }
+        return
+    }
+    if phase != Phase.Shown { return }
+    for i in 0..img_n {
+        if imgs[i].state == ImgState.Wanted and near_view(i) {
+            imgs[i].state = ImgState.Failed
+            if resolve_attr(imgs[i].node, Attr.Src, mut u) {
+                imgs[i].state = ImgState.Loading
+                jobs[f] = Job(kind: 2, index: i)
+                fetch_start(f, u)
+                return
+            }
+        }
+    }
+}
+fn near_view(n: 0..IMGS) -> bool {                      // loads only what is about to be seen
+    let i = img_item[n]
+    return i < ITEMS and items[i].y < scroll + view_h * 2 + 400 and items[i].y + items[i].h > scroll - 800
+}
+fn deliver(f: 2..FETCHES, ok: bool) {
+    if jobs[f].kind == 1 {
+        sheets_left = clamp(sheets_left - 1)
+        if ok and fetches[f].status == 200 {
+            let n = body_plain(f)
+            css_add(sheets[jobs[f].index] else 1, plain[0..n])
+        }
+        if phase == Phase.Shown { again_at = clamp(ticks + 20) }
+        return
+    }
+    let i = jobs[f].index
+    if i >= IMGS { return }
+    imgs[i].state = ImgState.Failed
+    if ok and fetches[f].status == 200 {
+        let n = body_plain(f)
+        let s = image_size(plain[0..n])
+        if s.ok {
+            let aw = attr_int(imgs[i].node, Attr.Width)
+            let want = if aw > 0 { min(aw, view_w) } else { min(s.w, view_w) }
+            let p = if (plain[0..n][0] else 0) == 0x89 { png_open(plain[0..n], clamp(want)) } else { jpeg_open(plain[0..n], clamp(want)) }
+            if p.ok {
+                let changed = imgs[i].w != p.w
+                imgs[i].w = p.w
+                imgs[i].h = p.h
+                imgs[i].at = p.at
+                imgs[i].pw = p.pw
+                imgs[i].ph = p.ph
+                imgs[i].state = ImgState.Ready
+                if changed { again_at = clamp(ticks + 15) }
+            }
+        }
+    }
+    refresh(App.Web)
+}
+
+// ================================================================ interactions
+fn damage_tools() {
+    let g = wins[App.Web.index]
+    if g.open { damage(g.x, g.y + TITLE, g.w, TOOL + 3) }
+}
+fn item_at(px: i32, py: i32) -> 0..=ITEMS {            // page coordinates
+    for i in reversed 0..item_n {
+        if items[i].kind != ItemKind.Box and px >= items[i].x and px < items[i].x + items[i].w and py >= items[i].y - 2 and py < items[i].y + items[i].h + 2 { return i }
+    }
+    for i in reversed 0..item_n {                      // button: its whole box can be clicked
+        if items[i].kind == ItemKind.Box and (nodes[items[i].node].tag == T_BUTTON or nodes[items[i].node].tag == T_A) and px >= items[i].x and px < items[i].x + items[i].w and py >= items[i].y and py < items[i].y + items[i].h { return i }
+    }
+    return ITEMS
+}
+fn web_click(px: Px, py: Px, w_: Px, h: Px) {
+    focus = FIELDS
+    if py < TOOL {
+        bar_on = false
+        if px >= 10 and px < 42 { go_back(-1) }
+        if px >= 44 and px < 76 { go_back(1) }
+        if px >= 78 and px < 110 { web_go(copy(page), false) }
+        if px >= 112 and px < 144 { go_text("borne:home") }
+        if px >= 152 and px < w_ - 134 { bar_on = true }
+        if px >= w_ - 124 { go_text("borne:shield") }
+        refresh(App.Web)
+        return
+    }
+    bar_on = false
+    if py > h - FOOT { return }
+    if px > w_ - 16 {
+        grab_bar = true
+        drag_bar(py, h)
+        return
+    }
+    refresh(App.Web)
+    let i = item_at(clamp(px), clamp(py - TOOL + scroll))
+    if i >= ITEMS { return }
+    let n = items[i].node
+    if items[i].kind == ItemKind.Blocked {
+        for k in 0..img_n { if imgs[k].node == n { imgs[k].state = ImgState.Wanted } }
+        again_at = clamp(ticks + 1)
+        return
+    }
+    if items[i].kind == ItemKind.Field {
+        let f = field_of(n)
+        if attr_is(n, Attr.Type, "submit") or attr_is(n, Attr.Type, "image") {
+            submit(n)
+            return
+        }
+        if f < FIELDS {
+            if attr_is(n, Attr.Type, "checkbox") or attr_is(n, Attr.Type, "radio") { fields[f].checked = not fields[f].checked } else { focus = f }
+        }
+        return
+    }
+    let l = if items[i].link != 0 { items[i].link } else { link_of(n) }
+    if l == 0 { return }
+    if nodes[l].tag == T_SUMMARY {
+        toggle(nodes[l].parent)
+        return
+    }
+    if nodes[l].tag == T_BUTTON {
+        submit(l)
+        return
+    }
+    follow(l)
+}
+fn toggle(n: NodeId) {
+    for i in 0..toggled_n { if toggled[i] == n {
+        toggled[i] = 0
+        again_at = clamp(ticks + 1)
+        return
+    } }
+    if toggled_n < 64 {
+        toggled[toggled_n] = n
+        toggled_n += 1
+    }
+    again_at = clamp(ticks + 1)
+}
+fn follow(l: NodeId) {
+    var u: Url = zero
+    if not resolve_attr(l, Attr.Href, mut u) { return }
+    if starts_with(u.host[0..u.host_len], "duckduckgo.com") and starts_with(u.path[0..u.path_len], "/l/?uddg=") {
+        pg_n = 0                                       // the real link is in the parameter: go there without passing through the click counter
+        var i: nat = 9
+        while i < u.path_len and i < 2048 {
+            let c = u.path[i]
+            if c == '&' { break }
+            var one: [1]u8 = zero
+            one[0] = c
+            if c == '%' {
+                one[0] = (hexv(u.path[i + 1] else '0') & 15) << 4 | hexv(u.path[i + 2] else '0') & 15
+                i += 2
+            }
+            w(one)
+            i += 1
+        }
+        let from = copy(u)
+        if not url_resolve(from, pg[0..pg_n], mut u) or u.local { return }
+        stripped = clamp(stripped + 1)
+    }
+    if u.frag != 0 and u.local == page.local and same_host(u, page) and u.path_len == page.path_len {
+        if bytes_equal(u.path[0..u.path_len], page.path[0..page.path_len]) {
+            jump_to(u.frag)
+            refresh(App.Web)
+            return
+        }
+    }
+    web_go(u, true)
+}
+fn submit(from: NodeId) {
+    var form = from
+    for _ in 0..200 { if form != 0 { if nodes[form].tag != T_FORM { form = nodes[form].parent } } }
+    if form == 0 { return }
+    if attr_is(form, Attr.Method, "post") {            // sending data would require cookies: not supported
+        pg_n = 0
+        w("<title>Form</title>")
+        w(PAGE_CSS)
+        w("<h1>Form not sent</h1><p>This form (login, order, message) needs cookies or JavaScript. Borne has neither: nothing was sent.</p>")
+        open_document(true)
+        return
+    }
+    pg_n = 0
+    var t: [2048]u8 = zero
+    let k = attr_text(form, Attr.Action, mut t)
+    var cut: 0..=2048 = 0
+    while cut < k and t[cut] != '?' { cut += 1 }
+    if cut > 0 { w(t[0..cut]) }
+    var sep = '?'
+    var n = after(form, form, false)
+    while n != 0 {
+        let tag = nodes[n].tag
+        if (tag == T_INPUT or tag == T_TEXTAREA) and has_attr(n, Attr.Name) and not attr_is(n, Attr.Type, "submit") {
+            let f = field_of(n)
+            let box_ = attr_is(n, Attr.Type, "checkbox") or attr_is(n, Attr.Type, "radio")
+            var on = true
+            if box_ and f < FIELDS { on = fields[f].checked }
+            if on {
+                w(if sep == '?' { "?" } else { "&" })
+                sep = '&'
+                var v: [2048]u8 = zero
+                let a = attr_text(n, Attr.Name, mut v)
+                walpha(v[0..a])
+                w("=")
+                if f < FIELDS and not box_ { walpha(fields[f].value[0..fields[f].len]) } else {
+                    let b = attr_text(n, Attr.Value, mut v)
+                    walpha(v[0..b])
+                }
+            }
+        }
+        n = after(n, form, false)
+    }
+    var u: Url = zero
+    if url_resolve(base_url, pg[0..pg_n], mut u) and (own_doc or not u.local) { web_go(u, true) }
+}
+fn drag_bar(py: i32, h: i32) {
+    let room = max(h - TOOL - FOOT, 1)
+    scroll = clamp((py - TOOL) * page_h / room - view_h / 2)
+    clamp_scroll()
+    refresh(App.Web)
+}
+fn web_scroll(by: i32) {
+    let old = scroll
+    scroll = clamp(scroll + by)
+    clamp_scroll()
+    if scroll != old { refresh(App.Web) }
+}
+fn web_hover(px: i32, py: i32) {
+    let i = if py < TOOL { ITEMS } else { item_at(px, clamp(py - TOOL + scroll)) }
+    var l: NodeId = 0
+    if i < ITEMS { l = items[i].link }
+    if l != hover {
+        hover = l
+        let g = wins[App.Web.index]
+        damage(g.x, g.y + g.h - FOOT, g.w, FOOT)
+    }
+}
+fn web_key(k: Key) {
+    match k {
+        Key.Ctrl(c) => {
+            if c == 'l' {
+                bar_on = true
+                bar_n = 0
+            }
+            if c == 'r' { web_go(copy(page), false) }
+            refresh(App.Web)
+            return
+        }
+        else => { }
+    }
+    if bar_on {
+        match k {
+            Key.Char(c) => bar_push(c)
+            Key.Back => bar_n = clamp(bar_n - 1)
+            Key.Delete => bar_n = 0
+            Key.Enter => bar_enter()
+            else => { }
+        }
+        damage_tools()
+        return
+    }
+    if focus < FIELDS {
+        let f = focus
+        match k {
+            Key.Char(c) => {
+                if c < 128 {
+                    if fields[f].len < 128 {
+                        fields[f].value[fields[f].len] = c
+                        fields[f].len += 1
+                    }
+                } else if fields[f].len < 127 {
+                    fields[f].value[fields[f].len] = 0xC0 | c >> 6
+                    fields[f].value[fields[f].len + 1] = 0x80 | c & 63
+                    fields[f].len += 2
+                }
+            }
+            Key.Back => {
+                while fields[f].len > 0 {
+                    fields[f].len -= 1
+                    if fields[f].value[fields[f].len] & 0xC0 != 0x80 { break }
+                }
+            }
+            Key.Enter => submit(fields[f].node)
+            else => { }
+        }
+        refresh(App.Web)
+        return
+    }
+    match k {
+        Key.Up => web_scroll(-60)
+        Key.Down => web_scroll(60)
+        Key.PageUp => web_scroll(60 - view_h)
+        Key.PageDown => web_scroll(view_h - 60)
+        Key.Home => web_scroll(-2000000000)
+        Key.End => web_scroll(2000000000)
+        Key.Back => go_back(-1)
+        Key.Char(c) => { if c == ' ' { web_scroll(view_h - 60) } }
+        else => { }
+    }
+}
+
+// ================================================================ display; isolated too
+fn draw_run(it: Item, x: i32, y: i32) {
+    var cx: i32 = x
+    var i: nat = it.at
+    let e = min(it.at + it.len, TXT)
+    let f = it.font
+    var space = false
+    while i < e {
+        if is_space(txt[i]) {
+            space = true
+            i += 1
+            continue
+        }
+        if space { cx = clamp(cx + char_width(f, 1)) }
+        space = false
+        let c = read_char(i)
+        let g = if it.upper { upcase(c.glyph) } else { c.glyph }
+        if g == 0 { round_rect(clamp(cx + 1), clamp(y + 3), 9, 12, 2, it.color, 70, false) } else if g != 0xFFFF { web_glyph(f, cx, y, clamp(g), it.color) }
+        cx = clamp(cx + char_width(f, g))
+        i += c.size
+    }
+}
+fn web_glyph(f: 0..12, x: i32, y: i32, g: u16, color: u32) {
+    let r = (f * WG + g - 1) * 8
+    let gw = WEB_GLYPHS[r + 1] else 0
+    let gh = WEB_GLYPHS[r + 2] else 0
+    let at = (WEB_GLYPHS[r + 4] else 0) | (WEB_GLYPHS[r + 5] else 0) << 8 | (WEB_GLYPHS[r + 6] else 0) << 16
+    let x0 = x + (WEB_GLYPHS[r + 3] else 128) - 128
+    let y0 = y + (WEB_GLYPHS[r + 7] else 32) - 32
+    for j in max(clip.y0 - y0, 0)..min(gh, clip.y1 - y0) {
+        let sy = y0 + j
+        for i in max(clip.x0 - x0, 0)..min(gw, clip.x1 - x0) {
+            let sx = x0 + i
+            if 0 <= sx < W and 0 <= sy < H {
+                let a = WEB_MASKS[at + j * gw + i] else 0
+                if a > 0 { back[sy][sx] = mix(back[sy][sx], color, a) }
+            }
+        }
+    }
+}
+fn paint_page(ox: i32, oy: i32) denies all {
+    fill_rect(clip.x0, clip.y0, W, H, page_bg)
+    let lo = clip.y0 - oy
+    let hi = clip.y1 - oy
+    for i in 0..item_n {
+        let iy = items[i].y
+        if iy > hi or iy + items[i].h + 4 < lo { continue }
+        let it = items[i]
+        let x: i32 = clamp(ox + it.x)
+        let y: i32 = clamp(oy + it.y)
+        match it.kind {
+            ItemKind.Box => {
+                let ring = it.radius > 0 and it.bg != CLEAR_COLOR and it.border[0] > 0 and it.border[1] == it.border[0] and it.border[2] == it.border[0] and it.border[3] == it.border[0]
+                if ring {                              // rounded frame: one background under another
+                    let q: i32 = it.border[0]
+                    let r: 0..=64 = min(it.radius, clamp(it.h / 2, 0..=64))
+                    round_rect(x, y, it.w, it.h, r, it.bcolor, 255, false)
+                    round_rect(clamp(x + q), clamp(y + q), clamp(it.w - 2 * q), clamp(it.h - 2 * q), max(r - q, 0), it.bg, 255, false)
+                    continue
+                }
+                if it.bg != CLEAR_COLOR { if it.radius > 0 { round_rect(x, y, it.w, it.h, min(it.radius, clamp(it.h / 2, 0..=64)), it.bg, 255, false) } else { fill_rect(x, y, it.w, it.h, it.bg) } }
+                if it.border[0] > 0 { fill_rect(clamp(x + it.radius), y, clamp(it.w - 2 * it.radius), it.border[0], it.bcolor) }
+                if it.border[2] > 0 { fill_rect(clamp(x + it.radius), clamp(y + it.h - it.border[2]), clamp(it.w - 2 * it.radius), it.border[2], it.bcolor) }
+                if it.border[3] > 0 { fill_rect(x, clamp(y + it.radius), it.border[3], clamp(it.h - 2 * it.radius), it.bcolor) }
+                if it.border[1] > 0 { fill_rect(clamp(x + it.w - it.border[1]), clamp(y + it.radius), it.border[1], clamp(it.h - 2 * it.radius), it.bcolor) }
+            }
+            ItemKind.Run => {
+                if it.bg != CLEAR_COLOR { fill_rect(clamp(x - 2), y, clamp(it.w + 4), it.h, it.bg) }
+                draw_run(it, x, y)
+                if it.line == 1 { tint_rect(x, clamp(y + WEB_ASC[it.font] + 2), it.w, 1, it.color, 150) }
+                if it.line == 2 { fill_rect(x, clamp(y + WEB_ASC[it.font] * 2 / 3), it.w, 1, it.color) }
+            }
+            ItemKind.Dot => {
+                if it.line > 0 {                       // triangle of <details>
+                    let ax = f32(x) + 6.0
+                    let ay = f32(y) + 7.0
+                    if it.line == 2 {
+                        stroke(ax - 1.0, ay + 1.0, ax + 4.0, ay + 6.0, 2.0, it.color)
+                        stroke(ax + 4.0, ay + 6.0, ax + 9.0, ay + 1.0, 2.0, it.color)
+                    } else {
+                        stroke(ax, ay - 2.0, ax + 5.0, ay + 3.0, 2.0, it.color)
+                        stroke(ax + 5.0, ay + 3.0, ax, ay + 8.0, 2.0, it.color)
+                    }
+                } else if it.len > 0 {
+                    var t: Text = zero
+                    format(mut t, "{it.len}.")
+                    label(Font.Ui, clamp(x + 14 - text_width(Font.Ui, t.buf[0..t.len])), clamp(y + 1), t, it.color)
+                } else { disc(clamp(x + 8), clamp(y + WEB_LINE[it.font] / 2), 3, it.color) }
+            }
+            ItemKind.Image => paint_image(it, x, y)
+            ItemKind.Blocked => {
+                round_rect(x, y, it.w, it.h, 6, 0xFFE9E4D8, 255, false)
+                if it.w > 150 and it.h >= 20 { text(Font.Small, clamp(x + 10), clamp(y + it.h / 2 - 8), "image from another site", 0xFF7B8486) }
+            }
+            ItemKind.Field => paint_field(it, x, y)
+        }
+    }
+}
+fn blend4(a: u32, b: u32, t: u32) -> u32 {              // blends two pixels, channels by pairs
+    let k = min(t, 255)
+    let rb = ((a & 0xFF00FF) * (256 - k) + (b & 0xFF00FF) * k) >> 8 & 0xFF00FF
+    let ag = ((a >> 8 & 0xFF00FF) * (256 - k) + (b >> 8 & 0xFF00FF) * k) & 0xFF00FF00
+    return clamp(rb | ag)
+}
+fn paint_image(it: Item, x: i32, y: i32) {
+    let k = img_of(it.node)
+    if k >= IMGS { return }
+    let g = imgs[k]
+    if g.state != ImgState.Ready or g.pw == 0 or g.ph == 0 {
+        if it.w > 24 { round_rect(x, y, it.w, it.h, 4, 0xFFECE7DD, 255, false) }
+        let a = attr_find(it.node, Attr.Alt)
+        if a < ATTRS and g.state == ImgState.Failed {
+            var r = it
+            r.at = attrs[a].at
+            r.len = min(attrs[a].len, 60)
+            r.font = 0
+            if it.w > 60 or r.len < 30 { draw_run(r, clamp(x + 4), clamp(y + 2)) }
+        }
+        return
+    }
+    let exact = g.pw == it.w and g.ph == it.h
+    let h1 = max(it.h, 1)
+    let w1 = max(it.w, 1)
+    for sy in max(y, clip.y0)..min(y + it.h, clip.y1) {
+        let v8 = (sy - y) * g.ph * 256 / h1             // position in the image, in 256ths of a pixel
+        let v = v8 >> 8
+        let v2 = if v + 1 < g.ph { v + 1 } else { v }
+        for sx in max(x, clip.x0)..min(x + it.w, clip.x1) {
+            var c: u32 = 0
+            if exact { c = pixels[g.at + v * g.pw + sx - x] else 0 } else {
+                let u8_ = (sx - x) * g.pw * 256 / w1
+                let u = u8_ >> 8
+                let u2 = if u + 1 < g.pw { u + 1 } else { u }
+                let fu: u32 = clamp(u8_ & 255)
+                c = blend4(blend4(pixels[g.at + v * g.pw + u] else 0, pixels[g.at + v * g.pw + u2] else 0, fu), blend4(pixels[g.at + v2 * g.pw + u] else 0, pixels[g.at + v2 * g.pw + u2] else 0, fu), clamp(v8 & 255))
+            }
+            let a = c >> 24
+            if a == 255 { back[sy][sx] = c } else if a > 0 { back[sy][sx] = mix(back[sy][sx], c, a) }
+        }
+    }
+}
+fn paint_field(it: Item, x: i32, y: i32) {
+    let n = it.node
+    let f = field_of(n)
+    let on = f == focus and f < FIELDS
+    if attr_is(n, Attr.Type, "submit") or attr_is(n, Attr.Type, "button") {
+        round_rect(x, y, it.w, it.h, 8, 0xFF2F8F83, 255, false)
+        let a = attr_find(n, Attr.Value)
+        var r = it
+        r.color = 0xFFFFFFFF
+        if a < ATTRS {
+            r.at = attrs[a].at
+            r.len = attrs[a].len
+            draw_run(r, clamp(x + 17), clamp(y + (it.h - WEB_LINE[it.font]) / 2))
+        } else { text_center(Font.Ui, x, clamp(y + 8), it.w, "Send", 0xFFFFFFFF) }
+        return
+    }
+    let square = attr_is(n, Attr.Type, "checkbox") or attr_is(n, Attr.Type, "radio")
+    round_rect(x, y, it.w, it.h, if square { 4 } else { 8 }, if on { 0xFFF2A33A } else { 0xFFC9C2B4 }, 255, false)
+    round_rect(clamp(x + 1), clamp(y + 1), clamp(it.w - 2), clamp(it.h - 2), if square { 3 } else { 7 }, 0xFFFFFFFF, 255, false)
+    if f >= FIELDS { return }
+    if square {
+        if fields[f].checked { round_rect(clamp(x + 5), clamp(y + 5), 10, 10, 2, 0xFF2F8F83, 255, false) }
+        return
+    }
+    let old = set_clip(clamp(x + 4), y, clamp(it.w - 8), it.h)
+    let ty: i32 = clamp(y + 9)
+    if fields[f].len > 0 {
+        let tw = text_width(Font.Ui, fields[f].value[0..fields[f].len])
+        let shift = max(tw - it.w + 28, 0)
+        text(Font.Ui, clamp(x + 12 - shift), ty, fields[f].value[0..fields[f].len], INK)
+        if on { fill_rect(clamp(x + 13 - shift + tw), clamp(y + 8), 2, 18, BRICK) }
+    } else {
+        let a = attr_find(n, Attr.Placeholder)
+        if a < ATTRS and not on {
+            let e = min(attrs[a].at + attrs[a].len, TXT)
+            if attrs[a].at <= e { text(Font.Ui, clamp(x + 12), ty, txt[attrs[a].at..e], MUTED) }
+        }
+        if on { fill_rect(clamp(x + 12), clamp(y + 8), 2, 18, BRICK) }
+    }
+    clip = old
+}
+fn arrow_button(x: i32, y: i32, dir: i32, on: bool) {
+    let c = if on { INK } else { 0xFFC9C2B4 }
+    let fx = f32(x + 16)
+    let fy = f32(y + 16)
+    let d = f32(dir)
+    stroke(fx - 5.0 * d, fy, fx + 4.0 * d, fy - 7.0, 2.2, c)
+    stroke(fx - 5.0 * d, fy, fx + 4.0 * d, fy + 7.0, 2.2, c)
+}
+fn web_draw(x: Px, y: Px, w_: Px, h: Px, active: bool) {
+    let vw: 100..=2000 = clamp(w_ - 14)
+    view_h = clamp(h - TOOL - FOOT)
+    if vw != view_w {
+        view_w = vw
+        again_at = clamp(ticks + 12)
+    }
+    // toolbar
+    fill_rect(x, y, w_, TOOL, 0xFFF1EDE4)
+    arrow_button(x + 10, y + 7, 1, visit_n > 0 and visit_at > 0)
+    arrow_button(x + 44, y + 7, -1, visit_at + 1 < visit_n)
+    let fx = f32(x)
+    let fy = f32(y)
+    for k in 0..9 {                                    // reload: arc and arrowhead
+        let a = 0.6 + f64(k) * 0.56
+        let b = a + 0.56
+        stroke(fx + 94.0 + 7.0 * f32(cos(a)), fy + 23.0 + 7.0 * f32(sin(a)), fx + 94.0 + 7.0 * f32(cos(b)), fy + 23.0 + 7.0 * f32(sin(b)), 2.0, INK)
+    }
+    disc(clamp(x + 100), clamp(y + 20), 3, INK)
+    stroke(fx + 120.0, fy + 23.0, fx + 128.0, fy + 15.0, 2.2, INK)
+    stroke(fx + 128.0, fy + 15.0, fx + 136.0, fy + 23.0, 2.2, INK)
+    stroke(fx + 123.0, fy + 22.0, fx + 123.0, fy + 30.0, 2.2, INK)
+    stroke(fx + 133.0, fy + 22.0, fx + 133.0, fy + 30.0, 2.2, INK)
+    stroke(fx + 123.0, fy + 30.0, fx + 133.0, fy + 30.0, 2.2, INK)
+    let bw = w_ - 286
+    round_rect(x + 152, y + 7, clamp(bw), 32, 9, if bar_on { AMBER } else { LINE }, 255, false)
+    round_rect(x + 153, y + 8, clamp(bw - 2), 30, 8, WHITE, 255, false)
+    let old = set_clip(x + 158, y + 7, clamp(bw - 12), 32)
+    var tx: i32 = x + 164
+    if not bar_on and not page.local and safe_site and phase != Phase.Loading {        // padlock
+        round_rect(tx, y + 21, 12, 9, 2, TEAL, 255, false)
+        stroke(f32(tx) + 3.0, fy + 21.0, f32(tx) + 3.0, fy + 17.0, 1.8, TEAL)
+        stroke(f32(tx) + 9.0, fy + 21.0, f32(tx) + 9.0, fy + 17.0, 1.8, TEAL)
+        stroke(f32(tx) + 3.0, fy + 16.0, f32(tx) + 9.0, fy + 16.0, 1.8, TEAL)
+        tx = clamp(tx + 20)
+    }
+    if bar_n == 0 { text(Font.Ui, clamp(tx + (if bar_on { 6 } else { 0 })), y + 14, "Address, or words to search here", MUTED) } else {
+        var width: i32 = 0
+        for c in bar[0..bar_n] { width = clamp(width + advance(Font.Ui, glyph_of(c))) }
+        let shift = if bar_on { max(width - bw + 40, 0) } else { 0 }
+        let host_end = if page.local or bar_on { 0 } else { min(8 + page.host_len, bar_n) }
+        latin(Font.Ui, clamp(tx - shift), y + 14, bar[0..bar_n], if bar_on or page.local { INK } else { MUTED })
+        if host_end > 8 {                              // the site name stands out: it is the part to read
+            latin(Font.Ui, clamp(tx + text_width(Font.Ui, "https://")), y + 14, bar[8..host_end], INK)
+        }
+        if bar_on { fill_rect(clamp(tx - shift + width + 1), y + 13, 2, 20, BRICK) }
+    }
+    if bar_n == 0 and bar_on { fill_rect(tx, y + 13, 2, 20, BRICK) }
+    clip = old
+    // shield
+    let sx = w_ - 124
+    let blocked = clamp(cookies_refused + total_scripts + scripts_blocked + total_third + third_blocked + stripped, u32)
+    round_rect(clamp(x + sx), y + 7, 114, 32, 9, 0xFFDCEBE6, 255, false)
+    let gx = f32(x + sx + 18)
+    stroke(gx - 7.0, fy + 16.0, gx, fy + 13.0, 2.2, TEAL)
+    stroke(gx, fy + 13.0, gx + 7.0, fy + 16.0, 2.2, TEAL)
+    stroke(gx - 7.0, fy + 16.0, gx - 6.0, fy + 25.0, 2.2, TEAL)
+    stroke(gx + 7.0, fy + 16.0, gx + 6.0, fy + 25.0, 2.2, TEAL)
+    stroke(gx - 6.0, fy + 25.0, gx, fy + 32.0, 2.2, TEAL)
+    stroke(gx + 6.0, fy + 25.0, gx, fy + 32.0, 2.2, TEAL)
+    var t: Text = zero
+    format(mut t, "{blocked}")
+    label(Font.Bold, clamp(x + sx + 34), y + 14, t, TEAL)
+    text(Font.Small, clamp(x + sx + 38 + text_width(Font.Bold, t.buf[0..t.len])), y + 16, if blocked > 999 { "" } else { "blocked" }, TEAL)
+    fill_rect(x, y + TOOL - 1, w_, 1, LINE)
+    if phase == Phase.Loading or phase == Phase.Styles {
+        let s = fetches[MAIN].state
+        let step = if phase == Phase.Styles { 80 } else if s == Fs.Resolve { 12 } else if s == Fs.Connect or s == Fs.Secure { 35 } else { 60 }
+        fill_rect(x, y + TOOL - 1, clamp(w_ * step / 100 + ticks % 64), 3, AMBER)
+    }
+    // page
+    let o2 = set_clip(x, y + TOOL, w_ - 14, clamp(h - TOOL - FOOT))
+    if clip.y0 < clip.y1 and clip.x0 < clip.x1 { paint_page(x, clamp(y + TOOL - scroll)) }
+    clip = o2
+    // scroll bar
+    let sbh = max(h - TOOL - FOOT, 1)
+    fill_rect(x + w_ - 14, y + TOOL, 14, sbh, 0xFFF1EDE4)
+    if page_h > sbh and page_h > 0 {
+        let th = max(sbh * sbh / page_h, 30)
+        let ty = scroll * (sbh - th) / max(page_h - sbh, 1)
+        round_rect(x + w_ - 11, clamp(y + TOOL + ty), 8, clamp(th), 4, 0xFFB9B2A4, 255, false)
+    }
+    // footer: hovered link, or summary of the loading
+    let yf = y + h - FOOT
+    fill_rect(x, yf, w_, FOOT, 0xFFF1EDE4)
+    fill_rect(x, yf, w_, 1, LINE)
+    t = zero
+    if phase == Phase.Loading {
+        text_str(mut t, match fetches[MAIN].state {
+            Fs.Resolve => "Looking up the name, over encrypted DNS…"
+            Fs.Connect, Fs.Secure => "Connecting and verifying the site's identity…"
+            else => "Receiving…"
+        })
+    } else if hover != 0 {
+        var u: [2048]u8 = zero
+        let k = attr_text(hover, Attr.Href, mut u)
+        for c in u[0..min(k, 130)] { if c >= 32 { text_push(mut t, c) } }
+    } else if page.local { text_str(mut t, "Internal page: nothing was sent") } else if page_error == Why.None {
+        format(mut t, "TLS 1.3, identity verified   ·   shown in {shown_ms} ms   ·   {scripts_blocked} script(s) and {third_blocked} third-party item(s) blocked")
+    }
+    let o3 = set_clip(x, yf, w_ - 20, FOOT)
+    label(Font.Small, x + 12, yf + 4, t, MUTED)
+    clip = o3
+    _ = active
+}

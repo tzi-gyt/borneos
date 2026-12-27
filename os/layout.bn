@@ -1,0 +1,1118 @@
+// BorneOS: style computation and layout. Isolated: reaches neither network, disk nor screen.
+const ITEMS = 60000
+const NONE_W = -1000000                    // automatic width
+const AUTO_M = -30000                      // automatic margin
+
+struct Look {
+    color: u32
+    bg: u32                                // 0x2000000: transparent
+    bcolor: u32
+    size: 0..=400                          // requested size in pixels
+    font: 0..12
+    bold: bool
+    italic: bool
+    mono: bool
+    upper: bool
+    line: 0..=2                            // underlined, struck through
+    align: 0..=2
+    display: 0..=9
+    hide: bool
+    pre: bool
+    list: 0..=2
+    m: [4]-30000..=30000                   // top, right, bottom, left
+    p: [4]0..=2000
+    b: [4]0..=20
+    width: i32                             // pixels, or -1-percent, or NONE_W
+    maxw: i32
+    height: 0..=20000
+    gap: 0..=400
+    justify: 0..=3
+    items: 0..=1
+    wrap: bool
+    column: bool
+    grow: bool
+    radius: 0..=64
+    columns: 0..=9
+}
+var looks: [NODES + 1]Look = zero
+
+enum ItemKind { Box, Run, Image, Field, Dot, Blocked }
+struct Item { kind: ItemKind, x: i32, y: i32, w: i32, h: i32, node: NodeId, link: NodeId, at: 0..=TXT, len: 0..=TXT, color: u32, bg: u32, bcolor: u32, border: [4]0..=20, radius: 0..=64, font: 0..12, line: 0..=2, serial: u32, upper: bool, pre: bool }
+var items: [ITEMS]Item = zero
+var item_n: 0..=ITEMS = 0
+var page_h: i32 = 0
+var page_w: i32 = 900
+var page_bg: u32 = 0xFFFFFFFF
+var line_serial: u32 = 0
+var span_min: [NODES + 1]i32 = zero        // minimum and maximum widths, 0: not computed yet
+var span_max: [NODES + 1]i32 = zero
+
+// Images: one entry per <img>, filled in by the browser
+const IMGS = 256
+enum ImgState { Wanted, Loading, Ready, Failed, ThirdParty }
+struct Img { node: NodeId, state: ImgState, w: 0..=20000, h: 0..=20000, at: u32, pw: 0..=2000, ph: 0..=4000 }
+var imgs: [IMGS]Img = zero
+var img_n: 0..=IMGS = 0
+var toggled: [64]NodeId = zero             // <details> opened or closed by hand
+var toggled_n: 0..=64 = 0
+// Form fields
+const FIELDS = 48
+struct Field { node: NodeId, value: [128]u8, len: 0..=128, checked: bool }
+var fields: [FIELDS]Field = zero
+var field_n: 0..=FIELDS = 0
+
+fn img_of(n: NodeId) -> 0..=IMGS {
+    for i in 0..img_n { if imgs[i].node == n { return i } }
+    return IMGS
+}
+fn field_of(n: NodeId) -> 0..=FIELDS {
+    for i in 0..field_n { if fields[i].node == n { return i } }
+    return FIELDS
+}
+
+// ================================================================ styles
+fn pick_font(l: Look) -> 0..12 {
+    if l.mono { return 11 }
+    let s = if l.size < 15 { 0 } else if l.size < 18 { 1 } else if l.size < 22 { 2 } else if l.size < 28 { 3 } else { 4 }
+    if l.bold { return s + 5 }
+    if l.italic and s <= 1 { return 10 }
+    return s
+}
+fn tag_look(n: NodeId, t: 0..=98, mut l: Look) {
+    match t {
+        1, 9, 50..57, 59, 68, 71 => l.display = 1
+        8 => {
+            l.display = 1
+            l.m[0] = 14
+            l.m[2] = 14
+        }
+        17..23 => {
+            l.display = 1
+            l.bold = true
+            l.size = match t {
+                17 => 32
+                18 => 24
+                19 => 19
+                else => 16
+            }
+            l.m[0] = if t == 17 { 18 } else { 20 }
+            l.m[2] = 10
+        }
+        14, 15 => {
+            l.display = 1
+            l.m[0] = 12
+            l.m[2] = 12
+            if nodes[nodes[n].parent].tag == T_LI {
+                l.m[0] = 0
+                l.m[2] = 0
+            }
+            l.p[3] = 28
+            l.list = if t == 15 { 2 } else { 1 }
+        }
+        16 => l.display = 9
+        T_A => {
+            if has_attr(n, Attr.Href) {
+                l.color = 0xFF1D6B8F
+                l.line = 1
+            }
+        }
+        30, 31 => l.bold = true
+        32, 33, 68, 92, 93 => l.italic = true
+        34, 91 => l.line = 1
+        35, 36 => l.line = 2
+        37, 39, 40, 41 => {
+            l.mono = true
+            l.size = 14
+        }
+        T_PRE => {
+            l.display = 1
+            l.mono = true
+            l.size = 14
+            l.pre = true
+            l.m[0] = 12
+            l.m[2] = 12
+        }
+        42, 57 => {
+            l.display = 1
+            l.m[0] = 12
+            l.m[2] = 12
+            l.m[1] = 32
+            l.m[3] = 32
+        }
+        58 => l.display = 1
+        61 => {
+            l.display = 1
+            l.m[3] = 32
+        }
+        60 => l.display = 1
+        62, 64, 65 => l.size = 13
+        63 => l.size = 19
+        66 => {
+            l.display = 1
+            l.align = 1
+        }
+        T_FORM, 72 => l.display = 1
+        T_SUMMARY => {
+            l.display = 1
+            l.p[3] = 20
+            l.bold = true
+        }
+        T_HR => {
+            l.display = 1
+            l.m[0] = 12
+            l.m[2] = 12
+            l.b[0] = 1
+            l.bcolor = 0xFFC9C6BE
+        }
+        T_TABLE => {
+            l.display = 6
+            l.align = 0
+        }
+        24..27 => l.display = 1
+        T_TR => l.display = 7
+        T_TD, T_TH => {
+            l.display = 8
+            for i in 0..4 { l.p[i] = 4 }
+            if t == T_TH { l.bold = true }
+        }
+        86 => {
+            l.display = 1
+            l.align = 1
+        }
+        89 => l.display = 2
+        90 => {
+            l.display = 2
+            l.bg = 0xFFFBE59B
+            l.color = 0xFF1F2427
+        }
+        94, 95 => l.display = 2
+        T_BODY => {
+            l.display = 1
+            for i in 0..4 { l.m[i] = 8 }
+        }
+        T_BUTTON => {
+            l.display = 3
+            l.bg = 0xFFE6E0D4
+            l.radius = 7
+            l.size = 16
+            l.color = 0xFF1B2A30
+            for i in 0..4 { l.p[i] = if i % 2 == 0 { 6 } else { 14 } }
+        }
+        T_INPUT, T_TEXTAREA, T_SELECT, T_IMG => {
+            l.display = 2
+            l.size = 16
+        }
+        2, 4, 5, 6, T_OPTION, T_TEMPLATE, T_SVG, 77, 78, 79, 80, 81, 82, 83, 84, 85, 87, 96, 97 => l.display = 0
+        else => { }
+    }
+}
+fn length_px(d: Decl, size: 0..=400, base: i32) -> i32 {
+    return match d.unit {
+        Unit.Em => clamp(d.val * size / 100)
+        Unit.Percent => clamp(d.val * base / 100)
+        else => d.val
+    }
+}
+fn apply(d: Decl, mut l: Look, parent_size: 0..=400) {
+    let v = d.val
+    let on = v != 0
+    match d.prop {
+        Prop.Color => l.color = 0xFF000000 | clamp(v, 0..0x1000000)
+        Prop.Background => l.bg = if v == CLEAR_COLOR { CLEAR_COLOR } else { 0xFF000000 | clamp(v, 0..0x1000000) }
+        Prop.BColor => l.bcolor = 0xFF000000 | clamp(v, 0..0x1000000)
+        Prop.FontSize => l.size = clamp(max(length_px(d, parent_size, parent_size), 9))
+        Prop.Bold => l.bold = on
+        Prop.Italic => l.italic = on
+        Prop.Mono => l.mono = on
+        Prop.Upper => l.upper = on
+        Prop.Underline => l.line = clamp(v)
+        Prop.Align => l.align = clamp(v)
+        Prop.Display => l.display = clamp(v)
+        Prop.Hide => { if on { l.hide = true } }
+        Prop.Pre => l.pre = on
+        Prop.List => l.list = clamp(v)
+        Prop.Justify => l.justify = clamp(v)
+        Prop.Items => l.items = clamp(v)
+        Prop.Wrap => l.wrap = on
+        Prop.Direction => l.column = on
+        Prop.Grow => l.grow = on
+        Prop.Columns => l.columns = clamp(v)
+        Prop.Gap => l.gap = clamp(length_px(d, l.size, 100))
+        Prop.Radius => l.radius = clamp(length_px(d, l.size, 64))
+        Prop.Height => { if d.unit != Unit.Percent { l.height = clamp(length_px(d, l.size, 0)) } }
+        Prop.Width => l.width = if d.unit == Unit.Auto { NONE_W } else if d.unit == Unit.Percent { -1 - clamp(v, 0..=100) } else { max(length_px(d, l.size, 0), 0) }
+        Prop.MaxWidth => l.maxw = if d.unit == Unit.Auto { NONE_W } else if d.unit == Unit.Percent { -1 - clamp(v, 0..=100) } else { max(length_px(d, l.size, 0), 0) }
+        Prop.MTop => set_margin(mut l, 0, d)
+        Prop.MRight => set_margin(mut l, 1, d)
+        Prop.MBottom => set_margin(mut l, 2, d)
+        Prop.MLeft => set_margin(mut l, 3, d)
+        Prop.PTop => l.p[0] = clamp(length_px(d, l.size, page_w))
+        Prop.PRight => l.p[1] = clamp(length_px(d, l.size, page_w))
+        Prop.PBottom => l.p[2] = clamp(length_px(d, l.size, page_w))
+        Prop.PLeft => l.p[3] = clamp(length_px(d, l.size, page_w))
+        Prop.BTop => l.b[0] = clamp(v)
+        Prop.BRight => l.b[1] = clamp(v)
+        Prop.BBottom => l.b[2] = clamp(v)
+        Prop.BLeft => l.b[3] = clamp(v)
+    }
+}
+fn set_margin(mut l: Look, i: 0..4, d: Decl) {
+    l.m[i] = if d.unit == Unit.Auto { if i == 1 or i == 3 { AUTO_M } else { 0 } } else { clamp(length_px(d, l.size, page_w), -200..=2000) }
+}
+fn class_hit(n: NodeId, h: u32) -> bool {
+    let i = attr_find(n, Attr.Class)
+    if i >= ATTRS { return false }
+    let s = attrs[i].at
+    let e = min(s + attrs[i].len, TXT)
+    var k: nat = s
+    while k < e {
+        while k < e and is_space(txt[k]) { k += 1 }
+        if k >= e { break }
+        let a = k
+        while k < e and not is_space(txt[k]) { k += 1 }
+        if a < k { if hash_text(txt[a..k]) == h { return true } }
+    }
+    return false
+}
+fn part_hit(p: Part, n: NodeId) -> bool {
+    if p.tag != 99 and p.tag != nodes[n].tag { return false }
+    if p.id != 0 and p.id != nodes[n].id { return false }
+    for c in p.cls { if c != 0 { if not class_hit(n, c) { return false } } }
+    return true
+}
+fn rule_hit(r: 0..=RULES, n: NodeId) -> bool {
+    let first = rules[r].part
+    let count = rules[r].count
+    if count == 0 or first + count > PARTS { return false }
+    if not part_hit(parts[first + count - 1], n) { return false }
+    var at = n
+    for k in reversed 0..count - 1 {
+        let need = parts[first + k] else return false
+        let direct = (parts[first + k + 1] else return false).child
+        at = nodes[at].parent
+        while at != 0 and not part_hit(need, at) {
+            if direct { return false }
+            effort = clamp(effort + 1)
+            at = nodes[at].parent
+        }
+        if at == 0 { return false }
+    }
+    return true
+}
+var hits: [256]0..=RULES = zero
+var hit_n: 0..=256 = 0
+var effort: u32 = 0                         // a malicious page cannot block the machine: capped work
+const EFFORT = 10000000
+fn gather(start: 0..=RULES, n: NodeId) {
+    var r = start
+    while r != 0 and effort < EFFORT {
+        effort += 1
+        if hit_n < 256 { if rule_hit(r, n) {
+            var k: 0..=256 = hit_n                     // sort by specificity, then by order
+            hit_n += 1
+            while k > 0 {
+                let o = hits[k - 1]
+                if rules[o].spec > rules[r].spec or rules[o].spec == rules[r].spec and o > r {
+                    if k < 256 { hits[k] = o }
+                    k -= 1
+                } else { break }
+            }
+            if k < 256 { hits[k] = r }
+        } }
+        r = rules[r].next
+    }
+}
+fn use_decls(from: 0..=DECLS, count: 0..=200, strong: bool, mut l: Look, parent_size: 0..=400) {
+    for pass in 0..2 {                                 // text size first: `em` units depend on it
+        for i in from..from + count {
+            if i < DECLS {
+                let d = decls[i]
+                if d.strong == strong and (d.prop == Prop.FontSize) == (pass == 0) { apply(d, mut l, parent_size) }
+            }
+        }
+    }
+}
+fn style_node(n: NodeId) {
+    let par = nodes[n].parent
+    var l: Look = zero
+    if par == 0 {
+        l.color = 0xFF1F2427
+        l.size = 16
+    } else {
+        let u = looks[par]
+        l.color = u.color
+        l.size = u.size
+        l.bold = u.bold
+        l.italic = u.italic
+        l.mono = u.mono
+        l.upper = u.upper
+        l.line = if u.display == 2 or u.display == 9 or nodes[par].tag == T_A { u.line } else { 0 }
+        l.align = u.align
+        l.pre = u.pre
+        l.list = u.list
+        l.hide = u.hide
+    }
+    l.bg = CLEAR_COLOR
+    l.bcolor = l.color
+    l.display = 2
+    l.width = NONE_W
+    l.maxw = NONE_W
+    let t = nodes[n].tag
+    if t == T_TEXT {
+        l.font = pick_font(l)
+        looks[n] = l
+        return
+    }
+    let psize = l.size
+    tag_look(n, t, mut l)
+    // old attributes still in common use
+    if nodes[n].len > 0 {
+        let bc = attr_find(n, Attr.Bgcolor)
+        if bc < ATTRS {
+            let c = css_color(txt[attrs[bc].at..clamp(attrs[bc].at + attrs[bc].len, 0..=TXT)] else return)
+            if c < NO_COLOR { l.bg = 0xFF000000 | c }
+        }
+        if attr_is(n, Attr.Align, "center") { l.align = 1 }
+        if attr_is(n, Attr.Align, "right") { l.align = 2 }
+        if (t == T_TABLE or t == T_TD or t == T_TH) and has_attr(n, Attr.Width) {
+            let w = attr_int(n, Attr.Width)
+            let wa = attr_find(n, Attr.Width)
+            if wa < ATTRS {
+                let e = attrs[wa].at + attrs[wa].len
+                let pc = e > 0 and (txt[e - 1] else 0) == '%'
+                l.width = if pc { -1 - min(w, 100) } else { w }
+            }
+        }
+        if has_attr(n, Attr.Hidden) { l.display = 0 }
+    }
+    hit_n = 0
+    if nodes[n].id != 0 { gather(buckets[nodes[n].id & 1023], n) }
+    let ci = attr_find(n, Attr.Class)
+    if ci < ATTRS {
+        let e = min(attrs[ci].at + attrs[ci].len, TXT)
+        var k: nat = attrs[ci].at
+        var done: u32 = 0
+        while k < e {
+            while k < e and is_space(txt[k]) { k += 1 }
+            if k >= e { break }
+            let a = k
+            while k < e and not is_space(txt[k]) { k += 1 }
+            if a < k {
+                let h = hash_text(txt[a..k])
+                if h != done { gather(buckets[h & 1023], n) }
+                done = h
+            }
+        }
+    }
+    if t < 98 { gather(buckets[tag_hash[t] & 1023], n) }
+    gather(any_rules, n)
+    for i in 0..hit_n { use_decls(rules[hits[i]].decl, rules[hits[i]].decls, false, mut l, psize) }
+    let si = attr_find(n, Attr.Style)
+    if si < ATTRS {
+        let from = decl_n
+        let a = attrs[si].at
+        let b = a + attrs[si].len
+        if b <= TXT { css_decls(txt[a..b]) }
+        let c = clamp(decl_n - from, 0..=200)
+        use_decls(from, c, false, mut l, psize)
+        use_decls(from, c, true, mut l, psize)
+        decl_n = from
+    }
+    for i in 0..hit_n { use_decls(rules[hits[i]].decl, rules[hits[i]].decls, true, mut l, psize) }
+    l.font = pick_font(l)
+    looks[n] = l
+}
+fn style_page() denies all {
+    if node_n == 0 { return }
+    effort = 0
+    var n: NodeId = 1
+    while n != 0 {
+        style_node(n)
+        let hidden = looks[n].display == 0 or looks[n].hide
+        n = after(n, 1, hidden)
+    }
+}
+
+// ================================================================ text
+struct Char { glyph: u32, size: 1..=4 }    // glyph: 0 = missing from the font
+fn read_char(at: 0..=TXT) -> Char {
+    let a = txt[at] else 0
+    if a < 128 { return Char(glyph: if a < 32 { 1 } else { WEB_LOW[a] }, size: 1) }
+    let b = txt[at + 1] else 0
+    if a < 0xE0 {
+        let c = (a & 31) << 6 | b & 63
+        return Char(glyph: WEB_LOW[c] else 0, size: 2)
+    }
+    let d = txt[at + 2] else 0
+    if a < 0xF0 {
+        let c = (a & 15) << 12 | (b & 63) << 6 | d & 63
+        if c == 0x200B or c == 0x200C or c == 0x200D or c == 0xFEFF or c == 0xFE0F { return Char(glyph: 0xFFFF, size: 3) }
+        return Char(glyph: WEB_HIGH[c - 0x2000] else 0, size: 3)
+    }
+    return Char(glyph: 0, size: 4)
+}
+fn char_width(font: 0..12, g: u32) -> 0..=255 {
+    if g == 0xFFFF { return 0 }
+    if g == 0 { return if font % 5 == 0 { 10 } else { 13 } }
+    return WEB_GLYPHS[(font * WG + g - 1) * 8] else 0
+}
+fn upcase(g: u32) -> u32 {                             // a-z and accented Latin letters
+    if 66 <= g <= 91 { return g - 32 }
+    return g
+}
+
+// ================================================================ intrinsic widths
+struct Span { min: i32, max: i32 }
+fn edges(l: Look) -> 0..=70000 { return l.p[1] + l.p[3] + l.b[1] + l.b[3] + max(l.m[1], 0) + max(l.m[3], 0) }
+fn fixed_width(w: i32) -> bool { return w >= 0 }
+
+fn atom_size(n: NodeId) -> Span {                      // images, fields: (width, height)
+    let t = nodes[n].tag
+    if t == T_IMG {
+        let k = img_of(n)
+        var w = if looks[n].width >= 0 { looks[n].width } else { attr_int(n, Attr.Width) }
+        var h = if looks[n].height > 0 { looks[n].height } else { attr_int(n, Attr.Height) }
+        if k < IMGS {
+            let iw = imgs[k].w
+            let ih = imgs[k].h
+            if iw > 0 and ih > 0 {
+                if w == 0 and h == 0 {
+                    w = iw
+                    h = ih
+                } else if h == 0 { h = clamp(w * ih / iw) } else if w == 0 { w = clamp(h * iw / ih) }
+            } else if imgs[k].state == ImgState.ThirdParty and (w == 0 or h == 0) {
+                w = if w == 0 { 200 } else { w }
+                h = if h == 0 { 44 } else { h }
+            }
+        }
+        if w == 0 or h == 0 { return Span(min: 24, max: 18) }
+        return Span(min: clamp(w), max: clamp(h))
+    }
+    if t == T_INPUT {
+        if attr_is(n, Attr.Type, "hidden") { return Span(min: 0, max: 0) }
+        if attr_is(n, Attr.Type, "checkbox") or attr_is(n, Attr.Type, "radio") { return Span(min: 20, max: 20) }
+        if attr_is(n, Attr.Type, "submit") or attr_is(n, Attr.Type, "button") { return Span(min: clamp(34 + attr_width(n, Attr.Value, 140)), max: 34) }
+        return Span(min: if looks[n].width >= 0 { max(looks[n].width, 60) } else { 240 }, max: 34)
+    }
+    if t == T_TEXTAREA { return Span(min: 360, max: 90) }
+    if t == T_SELECT { return Span(min: 160, max: 32) }
+    return Span(min: 0, max: 0)
+}
+fn attr_width(n: NodeId, a: Attr, other: i32) -> i32 {
+    let i = attr_find(n, a)
+    if i >= ATTRS { return other }
+    return text_span(attrs[i].at, attrs[i].len, looks[n].font)
+}
+fn text_span(at: 0..=TXT, len: 0..=TXT, font: 0..12) -> i32 {
+    var w: i32 = 0
+    var i: nat = at
+    let e = min(at + len, TXT)
+    while i < e {
+        let c = read_char(i)
+        w = clamp(w + char_width(font, c.glyph))
+        i += c.size
+    }
+    return w
+}
+fn is_atom(t: 0..=98) -> bool { return t == T_IMG or t == T_INPUT or t == T_TEXTAREA or t == T_SELECT }
+fn gone(n: NodeId) -> bool { return looks[n].display == 0 or looks[n].hide }
+
+// Width of the content of n without constraint (max) and at its tightest (min).
+fn measure(n: NodeId, depth: 0..=140) -> Span decreases depth {
+    if span_max[n] != 0 { return Span(min: span_min[n], max: span_max[n]) }
+    let l = looks[n]
+    let own = edges(l)
+    var lo: i32 = 0
+    var hi: i32 = 0
+    if is_atom(nodes[n].tag) {
+        let s = atom_size(n)
+        lo = min(s.min, 300)
+        hi = s.min
+    } else if fixed_width(l.width) {
+        lo = l.width
+        hi = l.width
+    } else if l.display == 6 and depth > 0 {           // table: sum of the widest columns
+        var a: [24]i32 = zero
+        var b: [24]i32 = zero
+        var r = after(n, n, false)
+        while r != 0 {
+            if nodes[r].tag == T_TR and not gone(r) {
+                var c = nodes[r].first
+                var i: 0..=24 = 0
+                while c != 0 {
+                    if looks[c].display == 8 and not gone(c) and i < 24 {
+                        let s = measure(c, depth - 1)
+                        let sp = max(attr_int(c, Attr.Colspan), 1)
+                        if sp == 1 {
+                            a[i] = max(a[i], s.min)
+                            b[i] = max(b[i], s.max)
+                        }
+                        i = clamp(i + sp)
+                    }
+                    c = nodes[c].next
+                }
+                r = after(r, n, true)
+            } else { r = after(r, n, nodes[r].tag == T_TABLE or gone(r)) }
+        }
+        for i in 0..24 {
+            lo = clamp(lo + a[i])
+            hi = clamp(hi + max(a[i], b[i]))
+        }
+    } else {
+        var row: i32 = 0                               // width of the current line
+        var word: i32 = 0
+        let across = l.display == 4 and not l.column or l.display == 7
+        var k = nodes[n].first
+        var gapped = false
+        while k != 0 {
+            let t = nodes[k].tag
+            if t == T_TEXT {
+                var i: nat = nodes[k].at
+                let e = min(i + nodes[k].len, TXT)
+                var blank = row == 0
+                while i < e {
+                    if is_space(txt[i]) {
+                        if l.pre and txt[i] == '\n' {
+                            hi = max(hi, row)
+                            row = 0
+                        } else if not blank or l.pre { row = clamp(row + char_width(l.font, 1)) }
+                        blank = true
+                        lo = max(lo, word)
+                        word = 0
+                        i += 1
+                    } else {
+                        let c = read_char(i)
+                        let w = char_width(l.font, c.glyph)
+                        row = clamp(row + w)
+                        word = clamp(word + w)
+                        blank = false
+                        i += c.size
+                    }
+                }
+                k = nodes[k].next
+                continue
+            }
+            if gone(k) {
+                k = nodes[k].next
+                continue
+            }
+            if t == T_BR {
+                hi = max(hi, row)
+                row = 0
+                lo = max(lo, word)
+                word = 0
+            } else if depth > 0 {
+                let s = measure(k, depth - 1)
+                let d = looks[k].display
+                if across {
+                    row = clamp(row + s.max + (if gapped { l.gap } else { 0 }))
+                    gapped = true
+                    word = clamp(word + s.min)
+                    if l.wrap {
+                        lo = max(lo, s.min)
+                        word = 0
+                    }
+                } else if d == 2 or d == 3 {
+                    row = clamp(row + s.max)
+                    lo = max(lo, s.min)
+                    word = 0
+                } else {
+                    hi = max(hi, max(row, s.max))
+                    row = 0
+                    lo = max(lo, s.min)
+                    word = 0
+                }
+            }
+            k = nodes[k].next
+        }
+        hi = max(hi, row)
+        lo = max(lo, word)
+        if l.maxw >= 0 {
+            hi = min(hi, l.maxw)
+            lo = min(lo, l.maxw)
+        }
+    }
+    span_min[n] = max(clamp(lo + own, 0..=100000), 1)
+    span_max[n] = max(clamp(hi + own, 0..=100000), 1)
+    return Span(min: span_min[n], max: span_max[n])
+}
+
+// ================================================================ layout
+fn new_item(kind: ItemKind, n: NodeId, x: i32, y: i32, w: i32, h: i32) -> 0..=ITEMS {
+    if item_n >= ITEMS { return ITEMS }
+    let i = item_n
+    items[i] = zero
+    items[i].kind = kind
+    items[i].node = n
+    items[i].x = x
+    items[i].y = y
+    items[i].w = w
+    items[i].h = h
+    items[i].bg = CLEAR_COLOR
+    item_n += 1
+    return i
+}
+fn move_items(from: 0..=ITEMS, to: 0..=ITEMS, dx: i32, dy: i32) {
+    for i in from..to { if i < ITEMS {
+        items[i].x = clamp(items[i].x + dx)
+        items[i].y = clamp(items[i].y + dy)
+    } }
+}
+fn link_of(start: NodeId) -> NodeId {
+    var n = start
+    for _ in 0..40 {
+        if n == 0 { return 0 }
+        if nodes[n].tag == T_A and has_attr(n, Attr.Href) or nodes[n].tag == T_BUTTON or nodes[n].tag == T_SUMMARY { return n }
+        if looks[n].display != 2 and nodes[n].tag != T_TEXT and looks[n].display != 3 and nodes[n].tag > 23 and false { return 0 }
+        n = nodes[n].parent
+    }
+    return 0
+}
+
+fn inline_edge(n: NodeId, side: 0..4) -> i32 {         // margin and padding of an inline element
+    let l = looks[n]
+    return if l.display != 2 { 0 } else { clamp((if l.m[side] == AUTO_M { 0 } else { l.m[side] }) + l.p[side], -200..=400) }
+}
+struct Flow { x: i32, right: i32, y: i32, cx: i32, serial: u32, first: 0..=ITEMS, height: 0..=20000, ascent: 0..=20000, space: bool, align: 0..=2, margin: i32, any: bool }
+
+// Finishes the line: aligns the pieces and moves on.
+fn end_line(mut f: Flow) {
+    if not f.any { return }
+    let free = max(f.right - f.cx, 0)
+    let dx = if f.align == 1 { free / 2 } else if f.align == 2 { free } else { 0 }
+    for i in f.first..item_n {
+        if i < ITEMS {
+            if items[i].serial == f.serial {
+                items[i].x = clamp(items[i].x + dx)
+                if items[i].kind == ItemKind.Run { items[i].y = clamp(f.y + f.ascent - WEB_ASC[items[i].font]) } else { items[i].y = clamp(f.y + max(f.ascent - items[i].h, 0)) }
+            } else if dx != 0 { items[i].x = clamp(items[i].x + dx) }
+        }
+    }
+    f.y = clamp(f.y + f.height)
+    start_line(mut f)
+}
+fn start_line(mut f: Flow) {
+    line_serial = wrap(line_serial + 1)
+    f.cx = f.x
+    f.serial = line_serial
+    f.first = item_n
+    f.height = 0
+    f.ascent = 0
+    f.space = false
+    f.any = false
+}
+fn open_margin(mut f: Flow) {                          // the pending margin becomes space
+    if f.margin != 0 and not f.any { f.y = clamp(f.y + f.margin) }
+    if not f.any { f.margin = 0 }
+}
+fn grow_line(mut f: Flow, h: 0..=20000, asc: 0..=20000) {
+    let below = max(f.height - f.ascent, h - asc)
+    f.ascent = max(f.ascent, asc)
+    f.height = clamp(max(f.ascent + below, f.height))
+}
+fn put_text(mut f: Flow, n: NodeId, link: NodeId) {
+    let l = looks[n]
+    let fnt = l.font
+    let line_h = WEB_LINE[fnt] * 5 / 4
+    let asc = WEB_ASC[fnt] + (line_h - WEB_LINE[fnt]) / 2
+    var i: nat = nodes[n].at
+    let e = min(i + nodes[n].len, TXT)
+    let par = nodes[n].parent
+    let bg = if looks[par].display == 2 { looks[par].bg } else { CLEAR_COLOR }
+    var run: 0..=ITEMS = ITEMS                         // current piece on this line
+    while i < e {
+        if is_space(txt[i]) {
+            if l.pre {
+                if txt[i] == '\n' {
+                    open_margin(mut f)
+                    f.any = true
+                    grow_line(mut f, line_h, clamp(asc))
+                    end_line(mut f)
+                    run = ITEMS
+                } else {
+                    f.cx = clamp(f.cx + char_width(fnt, 1) * (if txt[i] == '\t' { 4 } else { 1 }))
+                    run = ITEMS
+                }
+            } else { f.space = true }
+            i += 1
+            continue
+        }
+        // word
+        var k = i
+        var w: i32 = 0
+        while k < e and not is_space(txt[k]) {
+            let c = read_char(k)
+            let cw = char_width(fnt, if l.upper { upcase(c.glyph) } else { c.glyph })
+            if w + cw > f.right - f.x and k > i { break }
+            w = clamp(w + cw)
+            k += c.size
+            if c.size == 3 and c.glyph == 0 { break }  // ideographs: a break is possible anywhere
+        }
+        let gap = if f.space and f.any { char_width(fnt, 1) } else { 0 }
+        if f.any and f.cx + gap + w > f.right {
+            end_line(mut f)
+            run = ITEMS
+        }
+        let lead = if f.any { gap } else { 0 }
+        open_margin(mut f)
+        if run < ITEMS and f.any {
+            items[run].w = clamp(items[run].w + lead + w)
+            items[run].len = clamp(k - items[run].at)
+        } else {
+            let j = new_item(ItemKind.Run, n, clamp(f.cx + lead), f.y, w, WEB_LINE[fnt])
+            if j < ITEMS {
+                items[j].at = clamp(i)
+                items[j].len = clamp(k - i)
+                items[j].color = l.color
+                items[j].bg = bg
+                items[j].font = fnt
+                items[j].line = l.line
+                items[j].link = link
+                items[j].serial = f.serial
+                items[j].upper = l.upper
+                items[j].pre = l.pre
+                run = j
+            }
+        }
+        f.cx = clamp(f.cx + lead + w)
+        f.any = true
+        f.space = false
+        grow_line(mut f, line_h, clamp(asc))
+        i = max(k, i + 1)
+    }
+}
+fn put_atom(mut f: Flow, n: NodeId, link: NodeId) {
+    let s = atom_size(n)
+    var w: i32 = s.min
+    var h: i32 = s.max
+    if w <= 0 { return }
+    let room = max(f.right - f.x, 20)
+    if w > room {
+        h = clamp(h * room / w)
+        w = room
+    }
+    let gap = if f.space and f.any { 4 } else { 0 }
+    if f.any and f.cx + gap + w > f.right { end_line(mut f) }
+    let lead = if f.any { gap } else { 0 }
+    open_margin(mut f)
+    let t = nodes[n].tag
+    let k = if t == T_IMG { img_of(n) } else { IMGS }
+    let kind = if t != T_IMG { ItemKind.Field } else if k < IMGS { if imgs[k].state == ImgState.ThirdParty { ItemKind.Blocked } else { ItemKind.Image } } else { ItemKind.Image }
+    let j = new_item(kind, n, clamp(f.cx + lead), f.y, w, h)
+    if j < ITEMS {
+        items[j].link = link
+        items[j].serial = f.serial
+        items[j].color = looks[n].color
+        items[j].font = looks[n].font
+    }
+    f.cx = clamp(f.cx + lead + w + 2)
+    f.any = true
+    f.space = false
+    let hh = clamp(h, 0..=20000)
+    if t == T_IMG { grow_line(mut f, clamp(hh + 4), hh) } else { grow_line(mut f, clamp(hh + 4), clamp(hh / 2 + 8)) }
+}
+fn resolve(w: i32, base: i32) -> i32 { return if w == NONE_W { NONE_W } else if w < 0 { clamp((-1 - w) * base / 100) } else { w } }
+
+// Lays out element n in [x, x + avail] starting at y. Returns its height, vertical margins excluded.
+fn layout(n: NodeId, x: i32, y: i32, avail: i32, shrink: bool, depth: 0..=128) -> 0..=10000000 decreases depth {
+    let l = looks[n]
+    let ml = if l.m[3] == AUTO_M { 0 } else { l.m[3] }
+    let mr = if l.m[1] == AUTO_M { 0 } else { l.m[1] }
+    var w: i32 = clamp(max(avail - ml - mr, 10))
+    let room = w
+    let want = resolve(l.width, avail)
+    let cap = resolve(l.maxw, avail)
+    if want >= 0 and l.display != 8 { w = min(want, max(room, 10)) } else if shrink or l.display == 6 {
+        let s = measure(n, 140)
+        w = min(w, max(clamp(s.max - max(ml, 0) - max(mr, 0)), 10))
+    }
+    if cap >= 0 and l.display != 8 { w = min(w, max(cap, 10)) }
+    var bx: i32 = clamp(x + ml)
+    if l.m[3] == AUTO_M and l.m[1] == AUTO_M { bx = clamp(x + (avail - w) / 2) } else if l.m[3] == AUTO_M { bx = clamp(x + avail - w - mr) }
+    let paint_box = l.bg != CLEAR_COLOR or l.b[0] + l.b[1] + l.b[2] + l.b[3] > 0
+    var box_: 0..=ITEMS = ITEMS
+    if paint_box {
+        box_ = new_item(ItemKind.Box, n, bx, y, w, 0)
+        if box_ < ITEMS {
+            items[box_].bg = l.bg
+            items[box_].bcolor = l.bcolor
+            items[box_].border = l.b
+            items[box_].radius = l.radius
+        }
+    }
+    let ix: i32 = clamp(bx + l.b[3] + l.p[3])
+    let iw: i32 = max(clamp(w - l.b[1] - l.b[3] - l.p[1] - l.p[3]), 10)
+    let iy: i32 = clamp(y + l.b[0] + l.p[0])
+    var bottom: i32 = iy
+    if depth > 0 {
+        if l.display == 6 {
+            // -------------------------------------------------------- table
+            var lo: [24]i32 = zero
+            var hi: [24]i32 = zero
+            var cols: 0..=24 = 0
+            var r = after(n, n, false)
+            while r != 0 {                             // first pass: widths
+                if nodes[r].tag == T_TR and not gone(r) {
+                    var c = nodes[r].first
+                    var i: 0..=24 = 0
+                    while c != 0 {
+                        if looks[c].display == 8 and not gone(c) and i < 24 {
+                            let s = measure(c, 140)
+                            let sp = max(attr_int(c, Attr.Colspan), 1)
+                            if sp == 1 {
+                                let fix = resolve(looks[c].width, iw)
+                                lo[i] = max(lo[i], s.min)
+                                hi[i] = max(hi[i], if fix > 0 { max(fix, s.min) } else { s.max })
+                            }
+                            i = clamp(i + sp)
+                            cols = max(cols, i)
+                        }
+                        c = nodes[c].next
+                    }
+                    r = after(r, n, true)
+                } else { r = after(r, n, nodes[r].tag == T_TABLE or gone(r)) }
+            }
+            var sum_lo: i32 = 0
+            var sum_hi: i32 = 0
+            for i in 0..cols {
+                hi[i] = max(hi[i], lo[i])
+                sum_lo = clamp(sum_lo + lo[i])
+                sum_hi = clamp(sum_hi + hi[i])
+            }
+            var width: [24]i32 = zero
+            for i in 0..cols {
+                if sum_hi <= iw { width[i] = if want >= 0 and sum_hi > 0 { clamp(hi[i] * iw / sum_hi) } else { hi[i] } } else if sum_lo < iw { width[i] = clamp(lo[i] + clamp((iw - sum_lo) * (hi[i] - lo[i]), i64) / max(sum_hi - sum_lo, 1)) } else { width[i] = clamp(lo[i] * iw / max(sum_lo, 1)) }
+            }
+            r = after(n, n, false)
+            while r != 0 {
+                let t = nodes[r].tag
+                if t == T_TR and not gone(r) {
+                    let first = item_n
+                    var rowbox: 0..=ITEMS = ITEMS
+                    if looks[r].bg != CLEAR_COLOR {
+                        rowbox = new_item(ItemKind.Box, r, ix, bottom, iw, 0)
+                        if rowbox < ITEMS { items[rowbox].bg = looks[r].bg }
+                    }
+                    var c = nodes[r].first
+                    var i: 0..=24 = 0
+                    var cx: i32 = ix
+                    var tall: i32 = 0
+                    while c != 0 {
+                        if looks[c].display == 8 and not gone(c) and i < 24 {
+                            var cw: i32 = 0
+                            let sp = max(attr_int(c, Attr.Colspan), 1)
+                            for q in i..i + sp { if q < 24 { cw = clamp(cw + width[q]) } }
+                            tall = max(tall, layout(c, cx, bottom, cw, false, depth - 1))
+                            cx = clamp(cx + cw)
+                            i = clamp(i + sp)
+                        }
+                        c = nodes[c].next
+                    }
+                    for q in first..item_n { if q < ITEMS { if items[q].kind == ItemKind.Box and (looks[items[q].node].display == 8 and nodes[items[q].node].parent == r or q == rowbox) { items[q].h = tall } } }
+                    bottom = clamp(bottom + tall)
+                    r = after(r, n, true)
+                } else if t == 86 and not gone(r) {
+                    bottom = clamp(bottom + layout(r, ix, bottom, iw, false, depth - 1))
+                    r = after(r, n, true)
+                } else { r = after(r, n, gone(r)) }
+            }
+        } else if l.display == 4 and not l.column or l.display == 5 and l.columns > 1 {
+            // -------------------------------------------------------- flexible row, or simple grid
+            var kids: [48]NodeId = zero
+            var kw: [48]i32 = zero
+            var kn: 0..=48 = 0
+            var k = nodes[n].first
+            let grid = l.display == 5
+            while k != 0 {
+                let blank = nodes[k].tag == T_TEXT and text_blank(k)
+                if not blank and not gone(k) and kn < 48 {
+                    kids[kn] = k
+                    let s = if nodes[k].tag == T_TEXT { Span(min: 1, max: clamp(text_span(nodes[k].at, nodes[k].len, l.font) + 4)) } else { measure(k, 140) }
+                    let fw = resolve(looks[k].width, iw)
+                    let cw = clamp((iw - l.gap * (l.columns - 1)) / max(l.columns, 1), i32)
+                    kw[kn] = if grid { cw } else if fw >= 0 and nodes[k].tag != T_TEXT { min(fw, iw) } else { min(s.max, iw) }
+                    kn += 1
+                }
+                k = nodes[k].next
+            }
+            var a: 0..=48 = 0
+            while a < kn {
+                var b: 0..=48 = a                      // children a..b on this row
+                var used: i32 = 0
+                var growers = 0
+                while b < kn {
+                    let add = kw[b] + (if b > a { l.gap } else { 0 })
+                    if (l.wrap or grid) and b > a and used + add > iw { break }
+                    used = clamp(used + add)
+                    if looks[kids[b]].grow { growers = clamp(growers + 1) }
+                    b += 1
+                }
+                if used > iw and used > 0 {            // too wide: each one gives way in proportion
+                    let gaps = l.gap * (b - a - 1)
+                    let have = max(iw - gaps, 10)
+                    let need = max(used - gaps, 1)
+                    for i in a..b { if i < 48 { kw[i] = clamp(kw[i] * have / need) } }
+                    used = iw
+                }
+                let free = max(iw - used, 0)
+                if growers > 0 { for i in a..b { if i < 48 { if looks[kids[i]].grow { kw[i] = clamp(kw[i] + free / growers) } } } }
+                let slack = if growers > 0 { 0 } else { free }
+                var px: i32 = clamp(ix + (if l.justify == 1 { slack / 2 } else if l.justify == 2 { slack } else { 0 }))
+                let between = if l.justify == 3 and b > a + 1 { slack / (b - a - 1) } else { 0 }
+                var tall: i32 = 0
+                var from: [49]0..=ITEMS = zero
+                var heights: [48]i32 = zero
+                for i in a..b {
+                    if i < 48 {
+                        from[i] = item_n
+                        heights[i] = if nodes[kids[i]].tag == T_TEXT { text_block(kids[i], px, bottom, kw[i], n) } else { layout(kids[i], px, bottom, kw[i], false, depth - 1) }
+                        tall = max(tall, heights[i])
+                        from[i + 1] = item_n
+                        px = clamp(px + kw[i] + l.gap + between)
+                    }
+                }
+                if l.items == 1 { for i in a..b { if i < 48 { if heights[i] < tall { move_items(from[i], from[i + 1], 0, clamp((tall - heights[i]) / 2)) } } } }
+                bottom = clamp(bottom + tall)
+                a = max(b, clamp(a + 1, 0..=48))
+                if a < kn { bottom = clamp(bottom + l.gap) }
+            }
+        } else {
+            // -------------------------------------------------------- blocks and lines of text
+            var f: Flow = zero
+            f.x = ix
+            f.right = clamp(ix + iw)
+            f.y = iy
+            f.align = l.align
+            start_line(mut f)
+            if nodes[n].tag == T_SUMMARY and l.p[3] >= 18 {
+                let d = new_item(ItemKind.Dot, n, clamp(ix - 20), clamp(iy + 2), 20, 20)
+                if d < ITEMS {
+                    items[d].color = l.color
+                    items[d].line = if details_open(nodes[n].parent) { 2 } else { 1 }
+                }
+            }
+            if l.display == 9 and l.list > 0 {
+                let d = new_item(ItemKind.Dot, n, clamp(ix - 20), clamp(iy + 2), 20, 20)
+                if d < ITEMS {
+                    items[d].color = l.color
+                    items[d].font = l.font
+                    items[d].len = if l.list == 2 { list_number(n) } else { 0 }
+                }
+            }
+            var k = nodes[n].first
+            var link = link_of(n)
+            while k != 0 {
+                var skip = true
+                let t = nodes[k].tag
+                if t == T_TEXT { put_text(mut f, k, link) } else if gone(k) or (nodes[nodes[k].parent].tag == T_DETAILS and t != T_SUMMARY and not details_open(nodes[k].parent)) { } else if t == T_BR {
+                    if f.any { end_line(mut f) } else {
+                        open_margin(mut f)
+                        f.y = clamp(f.y + WEB_LINE[l.font] * 5 / 4)
+                    }
+                } else if is_atom(t) { put_atom(mut f, k, link) } else {
+                    let d = looks[k].display
+                    if d == 2 {
+                        skip = nodes[k].first == 0
+                        if not skip {
+                            link = link_of(k)
+                            f.cx = clamp(f.cx + inline_edge(k, 3))
+                        }
+                    } else if d == 3 {
+                        let s = measure(k, 140)
+                        let bw = min(clamp(s.max + 1, i32), max(f.right - f.x, 10))
+                        let gap = if f.space and f.any { 4 } else { 0 }
+                        if f.any and f.cx + gap + bw > f.right { end_line(mut f) }
+                        open_margin(mut f)
+                        let lead = if f.any { gap } else { 0 }
+                        let mt = max(looks[k].m[0], 0)
+                        let hh = layout(k, clamp(f.cx + lead), clamp(f.y + mt), bw, true, depth - 1)
+                        f.cx = clamp(f.cx + lead + bw)
+                        f.any = true
+                        f.space = false
+                        let full = clamp(hh + mt + max(looks[k].m[2], 0), 0..=20000)
+                        grow_line(mut f, full, clamp(min(full, 26)))
+                    } else {                           // block
+                        if f.any { end_line(mut f) }
+                        f.space = false
+                        let mt = looks[k].m[0]
+                        let mb = looks[k].m[2]
+                        let lead = if mt < 0 { f.margin + mt } else { max(f.margin, mt) }
+                        let at_top = f.y == iy and l.p[0] == 0 and l.b[0] == 0 and nodes[n].tag == T_BODY
+                        let top_y: i32 = clamp(f.y + (if at_top { min(lead, 8) } else { lead }))
+                        let before = item_n
+                        let hh = layout(k, f.x, top_y, clamp(f.right - f.x), d == 6, depth - 1)
+                        if hh > 0 or item_n > before {
+                            f.y = clamp(top_y + hh)
+                            f.margin = mb
+                        }
+                        start_line(mut f)
+                    }
+                }
+                // next element, going up out of the inline elements
+                if not skip { k = nodes[k].first } else {
+                    while k != 0 and nodes[k].next == 0 {
+                        k = nodes[k].parent
+                        if k == n { k = 0 } else { f.cx = clamp(f.cx + inline_edge(k, 1)) }
+                        if k != 0 { link = link_of(nodes[k].parent) }
+                    }
+                    if k != 0 { k = nodes[k].next }
+                }
+            }
+            end_line(mut f)
+            if l.p[2] > 0 or l.b[2] > 0 or l.bg != CLEAR_COLOR { f.y = clamp(f.y + max(f.margin, 0)) }
+            bottom = f.y
+        }
+    }
+    let total: 0..=10000000 = clamp(max(bottom - y + l.p[2] + l.b[2], l.height))
+    if box_ < ITEMS { items[box_].h = total }
+    return total
+}
+fn details_open(n: NodeId) -> bool {
+    var open = has_attr(n, Attr.Open)
+    for i in 0..toggled_n { if toggled[i] == n { open = not open } }
+    return open
+}
+fn text_blank(n: NodeId) -> bool {
+    let e = min(nodes[n].at + nodes[n].len, TXT)
+    for i in nodes[n].at..e { if not is_space(txt[i]) { return false } }
+    return true
+}
+fn text_block(n: NodeId, x: i32, y: i32, w: i32, parent: NodeId) -> i32 {
+    var f: Flow = zero
+    f.x = x
+    f.right = clamp(x + w)
+    f.y = y
+    start_line(mut f)
+    put_text(mut f, n, link_of(parent))
+    end_line(mut f)
+    return clamp(f.y - y)
+}
+fn list_number(n: NodeId) -> 0..=10000 {
+    let p = nodes[n].parent
+    var v: 0..=10000 = max(attr_int(p, Attr.Start), 1)
+    var k = nodes[p].first
+    while k != 0 and k != n {
+        if nodes[k].tag == T_LI and not gone(k) { v = clamp(v + 1) }
+        k = nodes[k].next
+    }
+    return v
+}
+fn layout_page(width: 100..=2000) denies all {
+    page_w = width
+    item_n = 0
+    for i in 0..=node_n {
+        span_min[i] = 0
+        span_max[i] = 0
+    }
+    page_h = 0
+    if node_n == 0 { return }
+    page_bg = 0xFFFFFFFF
+    let first = nodes[1].first
+    if looks[1].bg != CLEAR_COLOR { page_bg = looks[1].bg }
+    var b = first
+    while b != 0 {
+        if nodes[b].tag == T_BODY and looks[b].bg != CLEAR_COLOR { page_bg = looks[b].bg }
+        b = nodes[b].next
+    }
+    page_h = clamp(layout(1, 0, 0, width, false, 128) + 40)
+}

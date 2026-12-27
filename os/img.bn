@@ -1,0 +1,755 @@
+// BorneOS: PNG and JPEG images (baseline and progressive). Isolated: a malicious image can only fail.
+const RAW = 12582912
+const COEF = 4718592
+const POOL = 3145728
+var raw: [RAW]u8 = zero                    // decompressed PNG, or JPEG planes
+var coef: [COEF]i16 = zero
+var pixels: [POOL]u32 = zero               // images ready to display, end to end
+var pixel_n: 0..=POOL = 0
+
+struct Picture { ok: bool, w: 0..=20000, h: 0..=20000, at: 0..=POOL, pw: 0..=2000, ph: 0..=4000 }
+
+fn b32(s: []u8, at: nat) -> u32 { return (s[at] else 0) << 24 | (s[at + 1] else 0) << 16 | (s[at + 2] else 0) << 8 | (s[at + 3] else 0) }
+fn b16(s: []u8, at: nat) -> u16 { return (s[at] else 0) << 8 | (s[at + 1] else 0) }
+
+// Announced size, without decoding anything
+fn image_size(s: []u8) -> Picture denies all {
+    var p: Picture = zero
+    if s.len < 30 { return p }
+    if b32(s, 0) == 0x89504E47 {
+        p.w = clamp(b32(s, 16))
+        p.h = clamp(b32(s, 20))
+        p.ok = p.w > 0 and p.h > 0 and p.w * p.h <= 8000000
+    } else if b16(s, 0) == 0xFFD8 {
+        var at: nat = 2
+        while at + 9 < s.len {
+            if s[at] != 0xFF { return p }
+            let m = s[at + 1]
+            if m >= 0xC0 and m <= 0xC2 {
+                p.h = b16(s, at + 5) % 20001
+                p.w = b16(s, at + 7) % 20001
+                p.ok = p.w > 0 and p.h > 0 and p.w * p.h <= 8000000
+                return p
+            }
+            at = if m == 0xFF { at + 1 } else { clamp(at + 2 + b16(s, at + 2)) }
+        }
+    }
+    return p
+}
+struct Fit { w: 1..=2000, h: 1..=4000 }
+fn fit_in(w: 1..=20000, h: 1..=20000, bw: 1..=2000) -> Fit {
+    if w <= bw and h <= 4000 { return Fit(w: clamp(w), h: clamp(h)) }
+    let nh = h * bw / w
+    if nh > 4000 { return Fit(w: clamp(w * 4000 / h), h: 4000) }
+    return Fit(w: bw, h: clamp(nh))
+}
+
+// ================================================================ PNG
+struct Png { w: 1..=20000, h: 1..=20000, depth: 1..=16, kind: 0..=6, channels: 1..=4, stride: 1..=160000, pal: [256]u32, key: i64 }
+var packed: [BODY]u8 = zero
+fn png_open(s: []u8, box_w: 1..=2000) -> Picture denies all {
+    var pic = image_size(s)
+    if not pic.ok or s.len < 30 { return pic }
+    pic.ok = false
+    let depth = s[24]
+    let kind = s[25]
+    if s[28] != 0 or s[27] != 0 { return pic }         // interlaced: not supported
+    let ch = match kind {
+        0, 3 => 1
+        2 => 3
+        4 => 2
+        6 => 4
+        else => return pic
+    }
+    if depth != 8 and depth != 16 and not ((depth == 1 or depth == 2 or depth == 4) and ch == 1) { return pic }
+    if pic.w == 0 or pic.h == 0 { return pic }
+    var g = Png(w: pic.w, h: pic.h, depth: 8, kind: clamp(kind), channels: ch, stride: 1, pal: zero, key: -1)
+    g.depth = clamp(depth)
+    g.stride = clamp((pic.w * ch * depth + 7) / 8)
+    for i in 0..256 { g.pal[i] = 0xFF000000 }
+    var n: 0..=BODY = 0
+    var at: nat = 8
+    while at + 12 <= s.len {
+        let len = b32(s, at)
+        let name = b32(s, at + 4)
+        let d = at + 8
+        if d + len > s.len { break }
+        if name == 0x504C5445 { for i in 0..min(len / 3, 256) { g.pal[i] = 0xFF000000 | (s[d + i * 3] else 0) << 16 | (s[d + i * 3 + 1] else 0) << 8 | (s[d + i * 3 + 2] else 0) } }
+        if name == 0x74524E53 {
+            if kind == 3 { for i in 0..min(len, 256) { g.pal[i] = g.pal[i] & 0xFFFFFF | (s[d + i] else 255) << 24 } } else if kind == 0 { g.key = b16(s, d) } else if kind == 2 { g.key = (b16(s, d) & 255) << 16 | (b16(s, d + 2) & 255) << 8 | b16(s, d + 4) & 255 }
+        }
+        if name == 0x49444154 {
+            let k = min(len, BODY)
+            if n + k <= BODY and d + k <= s.len {
+                copy_row(mut packed[n..n + k], s[d..d + k])
+                n = clamp(n + k)
+            }
+        }
+        if name == 0x49454E44 { break }
+        at = d + len + 4
+    }
+    let need = (g.stride + 1) * g.h
+    if need > RAW { return pic }
+    let gotn = zlib_open(packed[0..n], mut raw) else return pic
+    if gotn < need { return pic }
+    let bpp: 1..=8 = clamp((ch * depth + 7) / 8)
+    if not unfilter(g, bpp) { return pic }
+    let f = fit_in(g.w, g.h, box_w)
+    if pixel_n + f.w * f.h > POOL { return pic }
+    pic.at = pixel_n
+    pic.pw = f.w
+    pic.ph = f.h
+    if f.w == g.w and f.h == g.h and g.depth == 8 {
+        for y in 0..f.h {
+            let row = y * (g.stride + 1) + 1
+            let o = pic.at + y * f.w
+            if row + g.stride <= RAW and o + f.w <= POOL { png_row(g, raw[row..row + g.stride], mut pixels[o..o + f.w]) }
+        }
+        pixel_n = clamp(pixel_n + f.w * f.h)
+        pic.ok = true
+        return pic
+    }
+    for y in 0..f.h {
+        for x in 0..f.w {
+            // average of the covered source area (4 x 4 samples at most)
+            let x0 = x * g.w / f.w
+            let x1 = max((x + 1) * g.w / f.w, x0 + 1)
+            let y0 = y * g.h / f.h
+            let y1 = max((y + 1) * g.h / f.h, y0 + 1)
+            let sx = (x1 - x0 + 3) / 4
+            let sy = (y1 - y0 + 3) / 4
+            var a: u32 = 0
+            var r: u32 = 0
+            var gg: u32 = 0
+            var b: u32 = 0
+            var c: 0..=64 = 0
+            var yy: nat = y0
+            while yy < y1 and c < 48 {
+                var xx: nat = x0
+                while xx < x1 and c < 48 {
+                    let p = png_pixel(g, xx, yy)
+                    let pa = p >> 24
+                    a = clamp(a + pa)
+                    r = clamp(r + (p >> 16 & 255) * pa)
+                    gg = clamp(gg + (p >> 8 & 255) * pa)
+                    b = clamp(b + (p & 255) * pa)
+                    c += 1
+                    xx = clamp(xx + sx)
+                }
+                yy = clamp(yy + sy)
+            }
+            let o = pic.at + y * f.w + x
+            if o < POOL { pixels[o] = if a == 0 or c == 0 { 0 } else { clamp(a / c, u8) << 24 | clamp(r / a, u8) << 16 | clamp(gg / a, u8) << 8 | clamp(b / a, u8) } }
+        }
+    }
+    pixel_n = clamp(pixel_n + f.w * f.h)
+    pic.ok = true
+    return pic
+}
+var above: [160008]u8 = zero               // previous line, already rebuilt
+fn unfilter(g: Png, bpp: 1..=8) -> bool {
+    let st = g.stride
+    for x in 0..st { above[x] = 0 }
+    for y in 0..g.h {
+        let row = y * (st + 1)
+        let f = raw[row] else return false
+        if f > 4 or row + 1 + st > RAW { return false }
+        unfilter_row(mut raw[row + 1..row + 1 + st], above[0..st], f, bpp)
+        copy_row(mut above[0..st], raw[row + 1..row + 1 + st])
+    }
+    return true
+}
+fn copy_row(mut to: []u8, from: []u8) { for i in 0..min(to.len, from.len) { to[i] = from[i] } }
+fn unfilter_row(mut t: []u8, up: []u8, f: 0..=4, bpp: 1..=8) {
+    let n = min(t.len, up.len)
+    match f {
+        0 => { }
+        1 => { for x in bpp..n { t[x] = wrap(t[x] + t[x - bpp]) } }
+        2 => { for x in 0..n { t[x] = wrap(t[x] + up[x]) } }
+        3 => {
+            for x in 0..min(bpp, n) { t[x] = wrap(t[x] + up[x] / 2) }
+            for x in bpp..n { t[x] = wrap(t[x] + (t[x - bpp] + up[x]) / 2) }
+        }
+        else => {
+            for x in 0..min(bpp, n) { t[x] = wrap(t[x] + up[x]) }
+            for x in bpp..n {              // the closest neighbour of left + above - corner
+                let a = t[x - bpp]
+                let b = up[x]
+                let c = up[x - bpp]
+                let pa = abs(b - c)
+                let pb = abs(a - c)
+                let pc = abs(a + b - 2 * c)
+                let near = if pa <= pb and pa <= pc { a } else if pb <= pc { b } else { c }
+                t[x] = wrap(t[x] + near)
+            }
+        }
+    }
+}
+// Image at its original size, 8 bits per channel: a whole line at once.
+fn png_row(g: Png, line: []u8, mut to: []u32) {
+    let n = to.len
+    var i: nat = 0
+    match g.kind {
+        6 => { for x in 0..n { if i + 4 <= line.len {
+            let a = line[i + 3]
+            to[x] = if a == 0 { 0 } else { a << 24 | line[i] << 16 | line[i + 1] << 8 | line[i + 2] }
+            i += 4
+        } } }
+        2 => { for x in 0..n { if i + 3 <= line.len {
+            let v = line[i] << 16 | line[i + 1] << 8 | line[i + 2]
+            to[x] = if v == g.key { 0 } else { 0xFF000000 | v }
+            i += 3
+        } } }
+        3 => { for x in 0..min(n, line.len) {
+            let p = g.pal[line[x]]
+            to[x] = if p >> 24 == 0 { 0 } else { p }
+        } }
+        0 => { for x in 0..min(n, line.len) { to[x] = if line[x] == g.key { 0 } else { 0xFF000000 | line[x] * 0x10101 } } }
+        else => { for x in 0..n { if i + 2 <= line.len {
+            to[x] = if line[i + 1] == 0 { 0 } else { line[i + 1] << 24 | line[i] * 0x10101 }
+            i += 2
+        } } }
+    }
+}
+fn png_pixel(g: Png, x: nat, y: nat) -> u32 {
+    let row = clamp(y, 0..20000) * (g.stride + 1) + 1
+    let xx = clamp(x, 0..20000)
+    if g.depth < 8 {
+        let bit = xx * g.depth
+        let v = (raw[row + bit / 8] else 0) >> (8 - g.depth - bit % 8 & 7) & (1 << g.depth) - 1
+        if g.kind == 3 { return g.pal[v] }
+        let l = clamp(v * 255 / max((1 << g.depth) - 1, 1), u8)
+        return (if v == g.key { 0 } else { 0xFF000000 }) | l * 0x10101
+    }
+    let w = if g.depth == 16 { 2 } else { 1 }
+    let i = row + xx * g.channels * w
+    let a = raw[i] else 0
+    if g.kind == 3 { return g.pal[a] }
+    if g.kind == 0 { return (if a == g.key { 0 } else { 0xFF000000 }) | a * 0x10101 }
+    let b = raw[i + w] else 0
+    if g.kind == 4 { return b << 24 | a * 0x10101 }
+    let c = raw[i + 2 * w] else 0
+    let rgb = a << 16 | b << 8 | c
+    if g.kind == 2 { return (if rgb == g.key { 0 } else { 0xFF000000 }) | rgb }
+    return (raw[i + 3 * w] else 0) << 24 | rgb
+}
+
+// ================================================================ JPEG
+const ZIG: [64]0..64 = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63]
+struct JHuff { fast: [512]u16, limit: [18]i32, delta: [17]i32, values: [256]u8, ok: bool }     // fast: length, value
+struct JComp { id: u8, h: 1..=4, v: 1..=4, q: 0..4, bw: 0..=3000, bh: 0..=3000, base: 0..=COEF, dc: 0..4, ac: 0..4, pred: i32, plane: 0..=RAW }
+struct Jpg { w: 1..=20000, h: 1..=20000, n: 0..=3, hmax: 1..=4, vmax: 1..=4, progressive: bool, comp: [3]JComp, quant: [4][64]u16, restart: u16, at: nat, bits: u64, have: 0..=64, pad: 0..=64, eob: u32, ended: bool }
+var jtabs: [8]JHuff = zero                 // four DC tables, four AC tables
+var jpg: Jpg = Jpg(w: 1, h: 1, n: 0, hmax: 1, vmax: 1, progressive: false, comp: [JComp(id: 0, h: 1, v: 1, q: 0, bw: 0, bh: 0, base: 0, dc: 0, ac: 0, pred: 0, plane: 0) repeat 3], quant: zero, restart: 0, at: 0, bits: 0, have: 0, pad: 0, eob: 0, ended: false)
+
+fn jhuff_build(mut h: JHuff, counts: [16]u8, vals: [256]u8) {
+    h.values = vals
+    h.fast = zero
+    var code: i32 = 0
+    var k: i32 = 0
+    for l in 1..17 {
+        h.delta[l] = wrap(k - code)
+        k = wrap(k + counts[l - 1])
+        code = wrap(code + counts[l - 1])
+        h.limit[l] = if counts[l - 1] == 0 { -1 } else { wrap(code - 1) }
+        if l <= 9 { for q in 0..counts[l - 1] {              // short codes: every 9-bit extension
+            let c0 = clamp(wrap(code - counts[l - 1] + q, i32), 0..=511) << (9 - l)
+            for w_ in 0..1 << (9 - l) { if c0 + w_ < 512 { h.fast[c0 + w_] = l << 8 | (vals[k - counts[l - 1] + q] else 0) } }
+        } }
+        code = wrap(code * 2)
+    }
+    h.ok = true
+}
+// Bit reader: a reserve of 64 bits. At the next marker the stream stops, zeros are read (pad) and `ended` says so.
+fn jfill(s: []u8) {
+    while jpg.have <= 56 and jpg.at < s.len and jpg.pad == 0 {
+        let c = s[jpg.at]
+        if c == 0xFF {
+            if (s[jpg.at + 1] else 0xD9) != 0 { return }
+            jpg.at = clamp(jpg.at + 2)
+        } else { jpg.at += 1 }
+        jpg.bits = wrap(jpg.bits << 8 | c, u64)
+        jpg.have += 8
+    }
+}
+fn jneed(s: []u8, n: 0..=16) {
+    if jpg.have >= n { return }
+    jfill(s)
+    if jpg.have < n {
+        let k = n - jpg.have
+        jpg.bits = wrap(jpg.bits << k, u64)
+        jpg.pad = clamp(jpg.pad + k)
+        jpg.have = n
+    }
+}
+fn jdrop(n: 0..=16) {
+    jpg.have = clamp(jpg.have - n)
+    if jpg.have < jpg.pad {
+        jpg.pad = jpg.have
+        jpg.ended = true
+    }
+}
+fn jpeek(n: 0..=16) -> 0..=65535 { return jpg.bits >> (clamp(jpg.have - n, 0..=63)) & (1 << n) - 1 }
+fn jbits(s: []u8, n: 0..=16) -> 0..=65535 {
+    if n == 0 { return 0 }
+    jneed(s, n)
+    let v = jpeek(n)
+    jdrop(n)
+    return v
+}
+fn jbit(s: []u8) -> 0..=1 { return jbits(s, 1) & 1 }
+fn jdecode(s: []u8, ac: bool, t: 0..4) -> u8 {
+    let h: 0..8 = if ac { t + 4 } else { t }
+    jneed(s, 16)
+    let v = jpeek(16)
+    let e = jtabs[h].fast[v >> 7]
+    if e != 0 {
+        jdrop(clamp(e >> 8))
+        return e & 255
+    }
+    for l in 1..17 {
+        let code = v >> (16 - l)
+        let lim = jtabs[h].limit[l]
+        if lim >= 0 and code <= lim {
+            jdrop(l)
+            return jtabs[h].values[jtabs[h].delta[l] + code] else 0
+        }
+    }
+    jdrop(16)
+    jpg.ended = true
+    return 0
+}
+fn extend(v: 0..=65535, n: 0..=16) -> i32 { return if n > 0 and v < 1 << (n - 1) { v - (1 << n) + 1 } else { v } }
+fn put_coef(at: 0..=COEF, k: 0..64, v: i32) { if at + k < COEF { coef[at + k] = clamp(v) } }
+
+fn block_base(s: []u8, c: 0..3, at: 0..=COEF) {        // whole sequential block
+    let t = jdecode(s, false, jpg.comp[c].dc)
+    let n: 0..=16 = min(t, 16)
+    jpg.comp[c].pred = clamp(jpg.comp[c].pred + extend(jbits(s, n), n))
+    put_coef(at, 0, jpg.comp[c].pred)
+    var k: 0..=80 = 1
+    while k < 64 {
+        let rs = jdecode(s, true, jpg.comp[c].ac)
+        let r = rs >> 4
+        let z = rs & 15
+        if z == 0 {
+            if r != 15 { return }
+            k += 16
+            continue
+        }
+        k += r
+        if k >= 64 { return }
+        put_coef(at, ZIG[k], extend(jbits(s, z), z))
+        k += 1
+    }
+}
+fn block_prog(s: []u8, c: 0..3, at: 0..=COEF, ss: 0..64, se: 0..64, ah: 0..=13, al: 0..=13) {
+    if ss == 0 {
+        if ah == 0 {
+            let n: 0..=16 = min(jdecode(s, false, jpg.comp[c].dc), 16)
+            jpg.comp[c].pred = clamp(jpg.comp[c].pred + extend(jbits(s, n), n))
+            put_coef(at, 0, clamp(jpg.comp[c].pred * (1 << al)))
+        } else if jbit(s) == 1 and at < COEF { coef[at] = clamp(coef[at] | 1 << al) }
+        return
+    }
+    if ah == 0 {
+        if jpg.eob > 0 {
+            jpg.eob -= 1
+            return
+        }
+        var k: 0..=96 = ss
+        while k <= se {
+            let rs = jdecode(s, true, jpg.comp[c].ac)
+            let r = rs >> 4
+            let z = rs & 15
+            if z == 0 {
+                if r < 15 {
+                    jpg.eob = clamp((1 << r) - 1 + jbits(s, r))
+                    return
+                }
+                k += 16
+            } else {
+                k += r
+                if k > 63 { return }
+                put_coef(at, ZIG[k], clamp(extend(jbits(s, z), z) * (1 << al)))
+                k += 1
+            }
+        }
+        return
+    }
+    // refinement
+    let bit: i32 = 1 << al
+    var k: 0..=64 = ss
+    if jpg.eob == 0 {
+        while k <= se {
+            let rs = jdecode(s, true, jpg.comp[c].ac)
+            var r: -1..=16 = rs >> 4
+            var v: i32 = 0
+            if rs & 15 == 0 {
+                if r < 15 {
+                    jpg.eob = clamp((1 << max(r, 0)) + jbits(s, clamp(r)))
+                    break
+                }
+            } else { v = if jbit(s) == 1 { bit } else { -bit } }
+            while k <= se and k < 64 {
+                let q = at + ZIG[k]
+                if q >= COEF { return }
+                if coef[q] != 0 { refine(s, q, bit) } else {
+                    if r == 0 {
+                        if v != 0 { coef[q] = clamp(v) }
+                        k += 1
+                        break
+                    }
+                    r = clamp(r - 1)
+                }
+                k += 1
+            }
+            if jpg.ended { return }
+        }
+    }
+    if jpg.eob > 0 {
+        while k <= se and k < 64 {
+            let q = at + ZIG[k]
+            if q < COEF { if coef[q] != 0 { refine(s, q, bit) } }
+            k += 1
+        }
+        jpg.eob = clamp(jpg.eob - 1)
+    }
+}
+fn refine(s: []u8, q: 0..COEF, bit: i32) {
+    if jbit(s) == 1 { if clamp(coef[q], i32) & bit == 0 { coef[q] = clamp(if coef[q] > 0 { coef[q] + bit } else { coef[q] - bit }) } }
+}
+fn jpeg_scan(s: []u8, start: nat) {
+    let n = s[start + 2] else 0
+    if n < 1 or n > 3 or jpg.n == 0 { return }
+    var which: [3]0..3 = zero
+    for i in 0..n {
+        let id = s[start + 3 + i * 2] else 0
+        let t = s[start + 4 + i * 2] else 0
+        for c in 0..3 { if c < jpg.n and jpg.comp[c].id == id {
+            which[i] = c
+            jpg.comp[c].dc = t >> 4 & 3
+            jpg.comp[c].ac = t & 3
+        } }
+    }
+    let e = start + 3 + n * 2
+    let ss = (s[e] else 0) & 63
+    let se = (s[e + 1] else 0) & 63
+    let ah = min((s[e + 2] else 0) >> 4, 13)
+    let al = min((s[e + 2] else 0) & 15, 13)
+    jpg.at = clamp(start + b16(s, start))
+    jpg.have = 0
+    jpg.pad = 0
+    jpg.eob = 0
+    jpg.ended = false
+    for c in 0..3 { jpg.comp[c].pred = 0 }
+    let one = n == 1
+    let k0 = which[0]
+    let mw = (jpg.w + 8 * jpg.hmax - 1) / (8 * jpg.hmax)
+    let mh = (jpg.h + 8 * jpg.vmax - 1) / (8 * jpg.vmax)
+    let cols = if one { ((jpg.w * jpg.comp[k0].h + jpg.hmax - 1) / jpg.hmax + 7) / 8 } else { mw }
+    let rows = if one { ((jpg.h * jpg.comp[k0].v + jpg.vmax - 1) / jpg.vmax + 7) / 8 } else { mh }
+    var left: u32 = jpg.restart
+    for my in 0..rows {
+        for mx in 0..cols {
+            if jpg.restart > 0 {
+                if left == 0 {                         // restart point
+                    jpg.have = 0
+                    jpg.pad = 0
+                    while jpg.at + 1 < s.len and not (s[jpg.at] == 0xFF and 0xD0 <= (s[jpg.at + 1]) <= 0xD7) {
+                        if s[jpg.at] == 0xFF and (s[jpg.at + 1]) != 0 and (s[jpg.at + 1]) != 0xFF { return }
+                        jpg.at += 1
+                    }
+                    jpg.at = clamp(jpg.at + 2)
+                    jpg.eob = 0
+                    jpg.ended = false
+                    for c in 0..3 { jpg.comp[c].pred = 0 }
+                    left = jpg.restart
+                }
+                left = clamp(left - 1)
+            }
+            if jpg.ended and jpg.eob == 0 and jpg.restart == 0 { return }
+            for i in 0..n {
+                let c = which[i]
+                let hh = if one { 1 } else { jpg.comp[c].h }
+                let vv = if one { 1 } else { jpg.comp[c].v }
+                for by in 0..vv { for bx in 0..hh {
+                    let x = mx * hh + bx
+                    let y = my * vv + by
+                    if x < jpg.comp[c].bw and y < jpg.comp[c].bh {
+                        let at = fit(jpg.comp[c].base + (y * jpg.comp[c].bw + x) * 64, 0..=COEF) else return
+                        if jpg.progressive { block_prog(s, c, at, ss, se, ah, al) } else { block_base(s, c, at) }
+                    }
+                } }
+            }
+        }
+    }
+}
+// Inverse transform: eight columns at once, transposition, eight columns again.
+fn idct(b: []i16, q: [64]u16, mut out: [64]u8) {
+    if b.len < 64 { return }
+    var sparse = true
+    for i in 1..64 { if b[i] != 0 { sparse = false } }
+    if sparse {                            // flat area: the average is enough
+        let v: u8 = clamp(int(f32(b[0] * q[0]) * 0.125 + 128.5))
+        for i in 0..64 { out[i] = v }
+        return
+    }
+    var t: [64]f32 = zero
+    var u: [64]f32 = zero
+    for i in 0..64 { t[i] = f32(b[i] * q[i]) }
+    idct_pass(t, mut u)
+    for y in 0..8 { for x in 0..8 { t[x * 8 + y] = u[y * 8 + x] } }
+    idct_pass(t, mut u)
+    for y in 0..8 { for x in 0..8 { out[x * 8 + y] = clamp(int(u[y * 8 + x] * 0.125 + 128.5)) } }
+}
+fn idct_pass(t: [64]f32, mut r: [64]f32) {
+    for x in 0..8 {
+        let v1 = t[8 + x]
+        let v3 = t[24 + x]
+        let v5 = t[40 + x]
+        let v7 = t[56 + x]
+        let a0 = t[x] + t[32 + x]
+        let a1 = t[x] - t[32 + x]
+        let a2 = t[16 + x] * 0.5411961 - t[48 + x] * 1.306563
+        let a3 = t[16 + x] * 1.306563 + t[48 + x] * 0.5411961
+        let e0 = a0 + a3
+        let e3 = a0 - a3
+        let e1 = a1 + a2
+        let e2 = a1 - a2
+        let o0 = v1 * 1.3870399 + v3 * 1.1758756 + v5 * 0.7856950 + v7 * 0.2758994
+        let o1 = v1 * 1.1758756 - v3 * 0.2758994 - v5 * 1.3870399 - v7 * 0.7856950
+        let o2 = v1 * 0.7856950 - v3 * 1.3870399 + v5 * 0.2758994 + v7 * 1.1758756
+        let o3 = v1 * 0.2758994 - v3 * 0.7856950 + v5 * 1.1758756 - v7 * 1.3870399
+        r[x] = e0 + o0
+        r[8 + x] = e1 + o1
+        r[16 + x] = e2 + o2
+        r[24 + x] = e3 + o3
+        r[32 + x] = e3 - o3
+        r[40 + x] = e2 - o2
+        r[48 + x] = e1 - o1
+        r[56 + x] = e0 - o0
+    }
+}
+fn jpeg_open(s: []u8, box_w: 1..=2000) -> Picture denies all {
+    var pic = image_size(s)
+    if not pic.ok or pic.w == 0 or pic.h == 0 { return pic }
+    pic.ok = false
+    jpg.n = 0
+    jpg.restart = 0
+    var at: nat = 2
+    while at + 4 <= s.len {
+        if s[at] != 0xFF {
+            at += 1
+            continue
+        }
+        let m = s[at + 1]
+        if m == 0xFF or m == 0 or 0xD0 <= m <= 0xD8 {
+            at = at + (if m == 0xFF { 1 } else { 2 })
+            continue
+        }
+        if m == 0xD9 { break }
+        let seg = at + 2
+        let len = b16(s, seg)
+        let end = seg + len
+        match m {
+            0xDB => {
+                var p: nat = seg + 2
+                while p < end {
+                    let pq = s[p] else return pic
+                    p += 1
+                    for i in 0..64 {
+                        jpg.quant[pq & 3][ZIG[i]] = if pq >= 16 { b16(s, p + i * 2) } else { s[p + i] else 1 }
+                    }
+                    p += if pq >= 16 { 128 } else { 64 }
+                }
+            }
+            0xC4 => {
+                var p: nat = seg + 2
+                while p + 17 <= end {
+                    let tc = s[p] else return pic
+                    var counts: [16]u8 = zero
+                    var vals: [256]u8 = zero
+                    var total = 0
+                    for i in 0..16 {
+                        counts[i] = s[p + 1 + i] else 0
+                        total = clamp(total + counts[i])
+                    }
+                    if total > 256 { return pic }
+                    for i in 0..total { vals[i] = s[p + 17 + i] else 0 }
+                    if tc >= 16 { jhuff_build(mut jtabs[(tc & 3) + 4], counts, vals) } else { jhuff_build(mut jtabs[tc & 3], counts, vals) }
+                    p = clamp(p + 17 + total)
+                }
+            }
+            0xDD => jpg.restart = b16(s, seg + 2)
+            0xC0, 0xC1, 0xC2 => {
+                let n = s[seg + 7] else 0
+                if (s[seg + 2] else 0) != 8 or n != 1 and n != 3 { return pic }
+                jpg.w = pic.w
+                jpg.h = pic.h
+                jpg.progressive = m == 0xC2
+                jpg.hmax = 1
+                jpg.vmax = 1
+                for i in 0..n {
+                    let hv = s[seg + 9 + i * 3] else 0
+                    jpg.comp[i].id = s[seg + 8 + i * 3] else 0
+                    jpg.comp[i].h = if n == 1 { 1 } else { clamp(hv >> 4) }
+                    jpg.comp[i].v = if n == 1 { 1 } else { clamp(hv & 15) }
+                    jpg.comp[i].q = (s[seg + 10 + i * 3] else 0) & 3
+                    jpg.hmax = max(jpg.hmax, jpg.comp[i].h)
+                    jpg.vmax = max(jpg.vmax, jpg.comp[i].v)
+                }
+                var base: 0..=COEF = 0
+                var plane: 0..=RAW = 0
+                for i in 0..n {
+                    jpg.comp[i].bw = clamp((jpg.w + 8 * jpg.hmax - 1) / (8 * jpg.hmax) * jpg.comp[i].h)
+                    jpg.comp[i].bh = clamp((jpg.h + 8 * jpg.vmax - 1) / (8 * jpg.vmax) * jpg.comp[i].v)
+                    let size = jpg.comp[i].bw * jpg.comp[i].bh * 64
+                    if base + size > COEF { return pic }
+                    jpg.comp[i].base = base
+                    jpg.comp[i].plane = plane
+                    base = clamp(base + size)
+                    plane = clamp(plane + size)
+                }
+                for i in 0..base { coef[i] = 0 }
+                jpg.n = n
+            }
+            0xDA => {
+                if jpg.n == 0 { return pic }
+                jpeg_scan(s, seg)
+                at = max(jpg.at, seg)
+                while at + 1 < s.len and not ((s[at]) == 0xFF and (s[at + 1]) != 0 and not (0xD0 <= (s[at + 1]) <= 0xD7)) { at += 1 }
+                continue
+            }
+            else => { }
+        }
+        at = max(end, at + 2)
+    }
+    if jpg.n == 0 { return pic }
+    // inverse transform into the planes
+    for c in 0..3 { if c < jpg.n {
+        let q = jpg.quant[jpg.comp[c].q]
+        let bw = jpg.comp[c].bw
+        for by in 0..jpg.comp[c].bh { for bx in 0..bw {
+            var o: [64]u8 = zero
+            let k0 = jpg.comp[c].base + (by * bw + bx) * 64
+            if k0 + 64 > COEF { continue }
+            idct(coef[k0..k0 + 64], q, mut o)
+            for y in 0..8 {
+                let k = jpg.comp[c].plane + (by * 8 + y) * bw * 8 + bx * 8
+                if k + 8 <= RAW { for x in 0..8 { raw[k + x] = o[y * 8 + x] } }
+            }
+        } }
+    } }
+    let f = fit_in(jpg.w, jpg.h, box_w)
+    if pixel_n + f.w * f.h > POOL { return pic }
+    pic.at = pixel_n
+    pic.pw = f.w
+    pic.ph = f.h
+    if f.w == jpg.w and f.h == jpg.h and whole_ratio() {
+        for y in 0..f.h {
+            let o = pic.at + y * f.w
+            if o + f.w <= POOL { jpeg_row(y, mut pixels[o..o + f.w]) }
+        }
+        pixel_n = clamp(pixel_n + f.w * f.h)
+        pic.ok = true
+        return pic
+    }
+    for y in 0..f.h { for x in 0..f.w {
+        let x0 = clamp(x * jpg.w / f.w, 0..=20000)
+        let x1 = clamp(max((x + 1) * jpg.w / f.w, x0 + 1), 0..=20001)
+        let y0 = clamp(y * jpg.h / f.h, 0..=20000)
+        let y1 = clamp(max((y + 1) * jpg.h / f.h, y0 + 1), 0..=20001)
+        let yy = plane_mean(0, x0, x1, y0, y1)
+        var v = yy * 0x10101
+        if jpg.n == 3 {
+            let cb = plane_mean(1, x0, x1, y0, y1) - 128
+            let cr = plane_mean(2, x0, x1, y0, y1) - 128
+            v = clamp(yy + (cr * 91881 >> 16), u8) << 16 | clamp(yy - (cb * 22554 + cr * 46802 >> 16), u8) << 8 | clamp(yy + (cb * 116130 >> 16), u8)
+        }
+        let o = pic.at + y * f.w + x
+        if o < POOL { pixels[o] = 0xFF000000 | v }
+    } }
+    pixel_n = clamp(pixel_n + f.w * f.h)
+    pic.ok = true
+    return pic
+}
+// Original size, with full or half resolution colours: the case of nearly every photo.
+fn whole_ratio() -> bool {
+    for c in 0..3 { if c < jpg.n {
+        let q = jpg.comp[c]
+        if (jpg.hmax != q.h and jpg.hmax != q.h * 2) or (jpg.vmax != q.v and jpg.vmax != q.v * 2) { return false }
+    } }
+    return jpg.comp[0].h == jpg.hmax and jpg.comp[0].v == jpg.vmax
+}
+fn jpeg_row(y: 0..=20000, mut to: []u32) {
+    let c0 = jpg.comp[0]
+    let n = to.len
+    let a = c0.plane + y * c0.bw * 8
+    if a + n > RAW { return }
+    if jpg.n != 3 {
+        gray_row(mut to, raw[a..a + n])
+        return
+    }
+    let c1 = jpg.comp[1]
+    let c2 = jpg.comp[2]
+    let b = c1.plane + y * c1.v / jpg.vmax * c1.bw * 8
+    let c = c2.plane + y * c2.v / jpg.vmax * c2.bw * 8
+    let half1 = jpg.hmax != c1.h
+    let half2 = jpg.hmax != c2.h
+    if b + n > RAW or c + n > RAW { return }
+    if half1 and half2 { color_row2(mut to, raw[a..a + n], raw[b..b + n], raw[c..c + n]) } else if not half1 and not half2 { color_row(mut to, raw[a..a + n], raw[b..b + n], raw[c..c + n]) } else { color_mixed(mut to, raw[a..a + n], raw[b..b + n], raw[c..c + n], half1, half2) }
+}
+fn ycc(yy: u8, u: u8, v: u8) -> u32 {
+    let cb = u - 128
+    let cr = v - 128
+    return 0xFF000000 | clamp(yy + (cr * 91881 >> 16), u8) << 16 | clamp(yy - (cb * 22554 + cr * 46802 >> 16), u8) << 8 | clamp(yy + (cb * 116130 >> 16), u8)
+}
+fn gray_row(mut to: []u32, a: []u8) { for x in 0..min(to.len, a.len) { to[x] = 0xFF000000 | a[x] * 0x10101 } }
+fn color_row(mut to: []u32, a: []u8, b: []u8, c: []u8) { for x in 0..min(min(to.len, a.len), min(b.len, c.len)) { to[x] = ycc(a[x], b[x], c[x]) } }
+fn color_mixed(mut to: []u32, a: []u8, b: []u8, c: []u8, half1: bool, half2: bool) {
+    for x in 0..min(min(to.len, a.len), min(b.len, c.len)) { to[x] = ycc(a[x], b[if half1 { x / 2 } else { x }], c[if half2 { x / 2 } else { x }]) }
+}
+fn color_row2(mut to: []u32, a: []u8, b: []u8, c: []u8) {          // two points per colour sample, sixteen points at once
+    let n = min(min(to.len, a.len), min(b.len, c.len))
+    var i: nat = 0
+    var k: nat = 0
+    while i + 16 <= n and k + 8 <= n {
+        for j in 0..8 {
+            let cb = b[k + j] - 128
+            let cr = c[k + j] - 128
+            let r = cr * 91881 >> 16
+            let g = cb * 22554 + cr * 46802 >> 16
+            let l = cb * 116130 >> 16
+            let y0 = a[i + j * 2]
+            let y1 = a[i + j * 2 + 1]
+            to[i + j * 2] = 0xFF000000 | clamp(y0 + r, u8) << 16 | clamp(y0 - g, u8) << 8 | clamp(y0 + l, u8)
+            to[i + j * 2 + 1] = 0xFF000000 | clamp(y1 + r, u8) << 16 | clamp(y1 - g, u8) << 8 | clamp(y1 + l, u8)
+        }
+        i += 16
+        k += 8
+    }
+    for x in i..n { to[x] = ycc(a[x], b[x / 2], c[x / 2]) }
+}
+fn plane_mean(c: 0..3, x0: 0..=20000, x1: 0..=20001, y0: 0..=20000, y1: 0..=20001) -> u8 {
+    let a0 = x0 * jpg.comp[c].h / jpg.hmax
+    let a1 = max(x1 * jpg.comp[c].h / jpg.hmax, a0 + 1)
+    let b0 = y0 * jpg.comp[c].v / jpg.vmax
+    let b1 = max(y1 * jpg.comp[c].v / jpg.vmax, b0 + 1)
+    let sx = (a1 - a0 + 3) / 4
+    let sy = (b1 - b0 + 3) / 4
+    let row = jpg.comp[c].bw * 8
+    var sum: u32 = 0
+    var n: 0..=64 = 0
+    var y: nat = b0
+    while y < b1 and n < 48 {
+        var x: nat = a0
+        while x < a1 and n < 48 {
+            sum = clamp(sum + (raw[jpg.comp[c].plane + clamp(y, 0..=20001) * row + clamp(x, 0..=20001)] else 0))
+            n += 1
+            x = clamp(x + sx)
+        }
+        y = clamp(y + sy)
+    }
+    return if n == 0 { 0 } else { clamp(sum / n) }
+}

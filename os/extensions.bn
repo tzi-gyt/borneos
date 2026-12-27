@@ -1,0 +1,1034 @@
+// BorneOS: extensions, small Borne programs attached to the system, in the spirit of eBPF.
+// Every load starts again from the source: proofs, duration, memory, then translation. Nothing is taken on trust.
+// Where the data it sees can go is proven too (self/flow.bn): the consent request shows that, not the author's word.
+// The user's consent holds for one exact text (SHA-256 digest): once modified, it must be given again.
+const PLUG_LIST = "extensions.txt"         // consents given, read again at startup
+const NAMED = 24
+struct Plug {
+    on: bool
+    broken: bool                           // switched off after a fault
+    name: [24]u8
+    name_len: 0..=24
+    hash: [32]u8
+    events: u64
+    blocked: u64
+    spent: u64                             // cycles, including the trip to ring 3
+    most: u64
+    mark: u64                              // digest of its durable memory, as stored on the disk
+}
+var plugs: [PLUGS]Plug = zero
+var plug_hooks: [HOOKS]bool = zero         // does anyone listen to this event? The only cost when there is no extension.
+var plug_note: Text = zero                 // short message in the top bar
+var plug_note_end: u64 = 0
+
+fn announce(before_: str, name: []u8, after_: str, extra: []u8) {
+    plug_note = zero
+    text_str(mut plug_note, before_)
+    text_str(mut plug_note, name)
+    text_str(mut plug_note, after_)
+    text_str(mut plug_note, extra)
+    plug_note_end = clamp(ticks + 500)
+    damage(0, 0, W, BAR)
+    print("notice: {plug_note}")
+}
+fn plug_refresh_hooks() {
+    for h in 0..HOOKS {
+        plug_hooks[h] = false
+        for k in 0..PLUGS { if plugs[k].on and not plugs[k].broken and exts[k].hooks[h].on { plug_hooks[h] = true } }
+    }
+}
+
+// ---------------------------------------------------------------- events
+fn uptime() -> nat { return clamp(ticks / 100) }
+// Presents the event, already filled in, to extension k. True if it refuses the event.
+// A fault switches the extension off; the current event is refused if letting it through would be a risk.
+fn consult(k: 0..PLUGS, h: 0..HOOKS) -> bool {
+    let c0 = cycles()
+    let fate = ext_call(k, h)
+    let c = clamp(cycles() - c0, 0..=1000000000000)
+    plugs[k].events = clamp(plugs[k].events + 1)
+    plugs[k].spent = clamp(plugs[k].spent + c)
+    plugs[k].most = max(plugs[k].most, c)
+    if fate == Fate.Fault {
+        plugs[k].broken = true
+        plug_refresh_hooks()
+        announce("", plugs[k].name[0..plugs[k].name_len], " is cut off: ", match ext_status {
+            0 => "it did not finish normally"
+            1 => "division by zero"
+            7 => "forbidden instruction"
+            14 => "action reserved for the system"
+            15 => "access outside its memory"
+            100 => "it exceeds its time"
+            else => "fault reported by the processor"
+        })
+        plug_redraw()
+        return h == H_CONNECT or h == H_FILE
+    }
+    if fate == Fate.Block { plugs[k].blocked = clamp(plugs[k].blocked + 1) }
+    return fate == Fate.Block
+}
+fn listens(k: 0..PLUGS, h: 0..HOOKS) -> bool { return plugs[k].on and not plugs[k].broken and exts[k].hooks[h].on }
+fn put_latin(k: 0..XSLOTS, at: 0..=XCELLS, s: []u8) {      // Latin-1 name -> Text in UTF-8
+    var t: Text = zero
+    for c in s { if c < 0x80 { text_push(mut t, c) } else {
+        text_push(mut t, 0xC0 | c >> 6)
+        text_push(mut t, 0x80 | c & 63)
+    } }
+    ext_text(k, at, t.buf[0..t.len])
+}
+// Filling in the events, for an active extension as for a dry run.
+fn fill_connect(k: 0..XSLOTS, site: []u8, page: []u8, second: nat) {
+    let e = exts[k].hooks[H_CONNECT].event
+    ext_text(k, e, site)
+    ext_text(k, clamp(e + 241), page)
+    ext_cell(k, e + 482, if bytes_equal(site, page) { 0 } else { 1 })
+    ext_cell(k, e + 483, second)
+}
+fn fill_packet(k: 0..XSLOTS, p: Packet_) {
+    let e = exts[k].hooks[H_PACKET].event
+    ext_cell(k, e, if p.incoming { 1 } else { 0 })
+    ext_cell(k, e + 1, p.protocol)
+    ext_cell(k, e + 2, p.address)
+    ext_cell(k, e + 3, p.port)
+    ext_cell(k, e + 4, p.size)
+    ext_cell(k, e + 5, p.second)
+}
+fn fill_file(k: 0..XSLOTS, name: []u8, erase: bool, size: 0..=FSIZE, second: nat) {
+    let e = exts[k].hooks[H_FILE].event
+    put_latin(k, e, name)
+    ext_cell(k, e + 241, if erase { 1 } else { 0 })
+    ext_cell(k, e + 242, size)
+    ext_cell(k, e + 243, second)
+}
+
+// ---------------------------------------------------------------- journal of the latest events
+// In memory only, to try an extension before allowing it. Keys are never recorded.
+// Closing the browser erases sites and packets, like the rest of the visit.
+const LOG_SITES = 32
+const LOG_PACKETS = 128
+const LOG_FILES = 16
+struct Site_ { site: [100]u8, site_len: 0..=100, page: [100]u8, page_len: 0..=100, second: nat }
+struct Packet_ { incoming: bool, protocol: u8, address: u32, port: u16, size: u16, second: nat }
+struct File_ { name: [24]u8, name_len: 0..=24, erase: bool, size: 0..=FSIZE, second: nat }
+var log_sites: [LOG_SITES]Site_ = zero
+var log_site_n: nat = 0
+var log_packets: [LOG_PACKETS]Packet_ = zero
+var log_packet_n: nat = 0
+var log_files: [LOG_FILES]File_ = zero
+var log_file_n: nat = 0
+fn plug_forget() {
+    log_sites = zero
+    log_site_n = 0
+    log_packets = zero
+    log_packet_n = 0
+}
+fn plug_connect(site: []u8, page: []u8) -> bool {
+    let r = log_site_n % LOG_SITES
+    log_sites[r] = zero
+    for i in 0..min(site.len, 100) { log_sites[r].site[i] = site[i] }
+    log_sites[r].site_len = min(site.len, 100)
+    for i in 0..min(page.len, 100) { log_sites[r].page[i] = page[i] }
+    log_sites[r].page_len = min(page.len, 100)
+    log_sites[r].second = uptime()
+    log_site_n = clamp(log_site_n + 1)
+    if not plug_hooks[H_CONNECT] { return false }
+    var no = false
+    for k in 0..PLUGS {
+        if not listens(k, H_CONNECT) { continue }
+        fill_connect(k, site, page, uptime())
+        if consult(k, H_CONNECT) { no = true }
+    }
+    return no
+}
+// IPv4 packet, header at p[14..]. Only measurements are shown: never the content.
+fn plug_packet(p: []u8, incoming: bool) -> bool {
+    if p.len < 34 or p.len > 2048 { return false }
+    if be16(p, 12) != 0x0800 { return false }
+    let at = 14 + (p[14] & 15) * 4
+    let proto = p[23]
+    let ported = proto == 6 or proto == 17
+    let q = Packet_(incoming: incoming, protocol: proto, address: be32(p, if incoming { 26 } else { 30 }), port: if ported { be16(p, if incoming { at } else { at + 2 }) } else { 0 }, size: p.len, second: uptime())
+    log_packets[log_packet_n % LOG_PACKETS] = q
+    log_packet_n = clamp(log_packet_n + 1)
+    if not plug_hooks[H_PACKET] { return false }
+    var no = false
+    for k in 0..PLUGS {
+        if not listens(k, H_PACKET) { continue }
+        fill_packet(k, q)
+        if consult(k, H_PACKET) { no = true }
+    }
+    return no
+}
+fn plug_key(key: Key) -> bool {
+    if not plug_hooks[H_KEY] { return false }
+    var code: u8 = 0
+    var with_ctrl = false
+    match key {
+        Key.Char(c) => code = c
+        Key.Ctrl(c) => {
+            code = c
+            with_ctrl = true
+        }
+        Key.Enter => code = 10
+        Key.Back => code = 8
+        Key.F(n) => { if n == 12 { return false } }        // F12 always opens the extensions
+        else => { }
+    }
+    var no = false
+    for k in 0..PLUGS {
+        if not listens(k, H_KEY) { continue }
+        let e = exts[k].hooks[H_KEY].event
+        ext_cell(k, e, code)
+        ext_cell(k, e + 1, if with_ctrl { 1 } else { 0 })
+        ext_cell(k, e + 2, uptime())
+        if consult(k, H_KEY) { no = true }
+    }
+    return no
+}
+fn plug_file(i: 0..FILES, erase: bool, size: 0..=FSIZE) -> bool {
+    let n = files[i].name_len
+    // the list of consents and durable memory are none of the extensions' business
+    if keeping or bytes_equal(files[i].name[0..n], PLUG_LIST) { return false }
+    log_files[log_file_n % LOG_FILES] = File_(name: files[i].name, name_len: n, erase: erase, size: size, second: uptime())
+    log_file_n = clamp(log_file_n + 1)
+    if not plug_hooks[H_FILE] { return false }
+    var no = false
+    for k in 0..PLUGS {
+        if not listens(k, H_FILE) { continue }
+        fill_file(k, files[i].name[0..n], erase, size, uptime())
+        if consult(k, H_FILE) {
+            no = true
+            announce("", plugs[k].name[0..plugs[k].name_len], if erase { " protects from deletion: " } else { " protects from writing: " }, files[i].name[0..n])
+        }
+    }
+    return no
+}
+// An extension may replace the way BorneOS places its windows. Its answer is brought back inside the screen:
+// the title bar of a window always stays reachable.
+const ROOM_H = H - BAR - DOCK_H - 20
+fn plug_arrange() {
+    if not plug_hooks[H_WINDOW] or full_screen { return }
+    var count: 0..=16 = 0
+    for w in wins { if w.open { count = clamp(count + 1) } }
+    let top: 0..=APPS = front() else APPS
+    for k in 0..PLUGS {
+        if not listens(k, H_WINDOW) { continue }
+        var rank: 0..16 = 0
+        for a in 0..APPS {
+            let w = wins[a]
+            if not w.open { continue }
+            let e = exts[k].hooks[H_WINDOW].event
+            ext_cell(k, e, a)
+            ext_cell(k, e + 1, rank)
+            ext_cell(k, e + 2, count)
+            ext_cell(k, e + 3, if a == top { 1 } else { 0 })
+            ext_cell(k, e + 4, max(w.x, 0))
+            ext_cell(k, e + 5, max(w.y - BAR, 0))
+            ext_cell(k, e + 6, w.w)
+            ext_cell(k, e + 7, w.h)
+            ext_cell(k, e + 8, W)
+            ext_cell(k, e + 9, ROOM_H)
+            if a != top { rank = clamp(rank + 1) }
+            _ = consult(k, H_WINDOW)
+            if plugs[k].broken { break }
+            let q = exts[k].placed
+            if q + 3 >= XCELLS { break }
+            let pw = clamp(xmem[k][q + 2], 0..=4096)
+            let ph = clamp(xmem[k][q + 3], 0..=4096)
+            if RESIZABLE[a] {
+                wins[a].w = clamp(max(pw, 300))
+                wins[a].h = clamp(clamp(ph, 160..=ROOM_H))
+            }
+            wins[a].x = clamp(clamp(xmem[k][q], 0..=4096), 0..=W - 120)
+            wins[a].y = clamp(BAR + clamp(clamp(xmem[k][q + 1], 0..=4096), 0..=ROOM_H - 60))
+        }
+    }
+    damage(0, 0, W, H)
+}
+fn plug_drawn(spent: u64, points: u32) {
+    if not plug_hooks[H_DRAW] { return }
+    var count: 0..=16 = 0
+    for w in wins { if w.open { count = clamp(count + 1) } }
+    for k in 0..PLUGS {
+        if not listens(k, H_DRAW) { continue }
+        let e = exts[k].hooks[H_DRAW].event
+        ext_cell(k, e, clamp(spent / per_micro(), 0..=4294967295))
+        ext_cell(k, e + 1, points)
+        ext_cell(k, e + 2, count)
+        _ = consult(k, H_DRAW)
+    }
+}
+
+// ---------------------------------------------------------------- durable memory (`keep var`)
+// traffic.bn stores its own in traffic.keep. Every reloaded value is checked: a damaged file breaks no proof.
+var keeping: bool = false                  // written by the system: extensions are not consulted
+fn keep_file_of(name: []u8, make: bool) -> ?0..FILES {
+    var t: [32]u8 = zero
+    let n: 0..=24 = min(max(name.len - 3, 0), 24)
+    if n == 0 or n > 19 { return none }
+    for i in 0..n { t[i] = name[i] }
+    let end = ".keep"
+    for i in 0..5 { t[n + i] = end[i] }
+    return if make { fs_create(t[0..n + 5]) } else { fs_find(t[0..n + 5]) }
+}
+// Stores the n bytes prepared in io_buf; mark is the digest of the last ones stored.
+fn keep_write(i: 0..FILES, n: 0..=FSIZE, mut mark: u64) {
+    let sum = content_sum(n)
+    keeping = true
+    if fs_write(i, n) { mark = sum }       // otherwise the next round tries again
+    keeping = false
+    refresh(App.Files)
+}
+fn keep_store(name: []u8, n: 0..=FSIZE, mut mark: u64) {
+    if n == 0 or content_sum(n) == mark { return }
+    let i = keep_file_of(name, true) else return
+    keep_write(i, n, mut mark)
+}
+fn keep_fetch(name: []u8) -> 0..=FSIZE {   // the last memory stored, in io_buf
+    let i = keep_file_of(name, false) else return 0
+    return fs_read(i) else 0
+}
+fn plug_store(k: 0..PLUGS) {
+    if plugs[k].on and not plugs[k].broken {
+        var m = plugs[k].mark
+        let name = plugs[k].name
+        if exts[k].keep.n > 0 { keep_store(name[0..plugs[k].name_len], clamp(keep_pack(exts[k].keep, xmem[k], mut io_buf)), mut m) }
+        plugs[k].mark = m
+    }
+}
+fn keep_everything() {                     // before shutting down, and every 20 seconds
+    for k in 0..PLUGS { plug_store(k) }
+    keep_system()
+}
+// Settings and records of the system itself: the kernel's `keep var`, stored by functions the compiler writes.
+const SYSTEM_KEEP = "borneos.keep"
+var system_mark: u64 = 0
+fn keep_system() {
+    keep_save_()
+    let n: 0..=FSIZE = clamp(keep_at)
+    for i in 0..n { io_buf[i] = keep_buf[i] }
+    if n == 0 or content_sum(n) == system_mark { return }
+    let i = fs_create(SYSTEM_KEEP) else return
+    keep_write(i, n, mut system_mark)
+}
+fn keep_boot() {
+    let i = fs_find(SYSTEM_KEEP) else return
+    let n = fs_read(i) else return
+    for k in 0..n { keep_buf[k] = io_buf[k] }
+    keep_end = n
+    keep_load_()
+    system_mark = content_sum(n)
+}
+var keep_due: u64 = 2000
+var second_due: u64 = 0
+fn plug_poll() {
+    if plug_note_end > 0 and ticks >= plug_note_end {
+        plug_note_end = 0
+        damage(0, 0, W, BAR)
+    }
+    if plug_scan_due and wins[App.Plugs.index].open {
+        plug_scan()
+        plug_study()
+    }
+    if ticks < second_due { return }
+    second_due = clamp(ticks + 100)
+    if plug_hooks[H_SECOND] { for k in 0..PLUGS {
+        if not listens(k, H_SECOND) { continue }
+        ext_cell(k, exts[k].hooks[H_SECOND].event, uptime())
+        _ = consult(k, H_SECOND)
+    } }
+    for k in 0..PLUGS { if plugs[k].on { plug_redraw() } }
+    if ticks >= keep_due {
+        keep_due = clamp(ticks + 2000)
+        keep_everything()
+    }
+}
+
+// ---------------------------------------------------------------- loading
+var plug_ok: bool = false                  // the last one read is acceptable
+var plug_hash: Key32 = zero
+fn judge_isolated() -> bool denies all { return ext_judge() }
+// Reads, proves and judges file i. The studio machine is shared: its program must be stopped.
+fn plug_compile(i: 0..FILES) -> bool {
+    plug_ok = false
+    ext_why = zero
+    ext_why_at = 0
+    check_due = clamp(ticks + 1)           // the studio will read its document again
+    compiler_reset()
+    _ = add_module("std/core.bn", IDE_CORE)
+    _ = add_module("extension.bn", EXT_LIB)
+    from_disk = true
+    load_source(i)
+    main_mod = clamp(mod_n)
+    user_at = add_module(files[i].name[0..files[i].name_len], utf[0..utf_n])
+    add_imports()
+    from_disk = false
+    let end = min(bsrc_n, SRC)
+    find_hooks(main_mod)
+    if user_at <= end { sha256(bsrc[user_at..end], mut plug_hash) }
+    add_hooks(module_has_main(main_mod))
+    for k in 1..mod_n { parse_module(k, k < main_mod) }
+    var ok = false
+    if err_n == 0 { ok = compile_isolated() }
+    explain_hooks()
+    if err_n > 0 {
+        for d in diags[0..diag_n] { if not d.warn {
+            text_str(mut ext_why, "line ")
+            text_nat(mut ext_why, line_in(d.at))
+            text_str(mut ext_why, ": ")
+            text_str(mut ext_why, d.msg.buf[0..d.msg.len])
+            return false
+        } }
+    }
+    if not ok { return false }
+    plug_ok = judge_isolated()
+    if not plug_ok and ext_why_at > 0 and not contains(ext_why.buf[0..ext_why.len], "line") { format(mut ext_why, " - line {line_in(ext_why_at)}") }
+    return plug_ok
+}
+fn plug_of(i: 0..FILES) -> 0..=PLUGS {
+    for k in 0..PLUGS { if plugs[k].on and bytes_equal(plugs[k].name[0..plugs[k].name_len], files[i].name[0..files[i].name_len]) { return k } }
+    return PLUGS
+}
+// Installs the program that was just judged.
+fn plug_install(i: 0..FILES) -> bool {
+    if not plug_ok { return false }
+    plug_ok = false
+    var k: 0..=PLUGS = plug_of(i)
+    for j in 0..PLUGS { if k == PLUGS and not plugs[j].on { k = j } }
+    if k == PLUGS {
+        ext_why = zero
+        format(mut ext_why, "{PLUGS} extensions at most: disable one first")
+        return false
+    }
+    plug_store(k)                          // replaced on the fly: the new version takes over the same keep variables
+    plugs[k].on = false
+    plug_refresh_hooks()
+    if not plug_translate(k) { return false }
+    plugs[k] = zero
+    plugs[k].name = files[i].name
+    plugs[k].name_len = files[i].name_len
+    plugs[k].hash = reveal(plug_hash)
+    let name = files[i].name
+    if exts[k].keep.n > 0 {
+        let n = keep_fetch(name[0..files[i].name_len])
+        _ = keep_unpack(exts[k].keep, mut xmem[k], io_buf[0..n])
+        plugs[k].mark = content_sum(n)
+    }
+    plugs[k].on = true
+    plug_refresh_hooks()
+    plug_arrange()
+    return true
+}
+fn plug_translate(k: 0..XSLOTS) -> bool {
+    jit_open()                             // the studio area serves as scratch space, then closes again
+    jready = false
+    var ok = ext_translate()
+    if ok {
+        ext_rights(k, Rights.Private)
+        ok = ext_place(k)
+        ext_rights(k, Rights.Run)
+    }
+    return ok and native_ok
+}
+// ---------------------------------------------------------------- dry run
+// The proven extension runs on the latest events, in a slot of its own. Nothing it answers is applied.
+struct Trial { done: bool, broken: bool, seen: u32, refused: u32, names: Text }
+var trial: Trial = zero
+fn trial_note(s: []u8) {
+    trial.refused = clamp(trial.refused + 1)
+    if trial.names.len > 150 or contains(trial.names.buf[0..trial.names.len], s) { return }
+    if trial.names.len > 0 { text_str(mut trial.names, ", ") }
+    text_str(mut trial.names, s)
+}
+fn trial_ask(h: 0..HOOKS) -> bool {
+    if trial.broken { return false }
+    let fate = ext_call(TRIAL, h)
+    trial.seen = clamp(trial.seen + 1)
+    if fate == Fate.Fault { trial.broken = true }
+    return fate == Fate.Block
+}
+fn plug_try() {
+    trial_clear()
+    if not plug_ok { return }
+    plug_ok = false
+    if not plug_translate(TRIAL) { return }
+    trial.done = true
+    let on_ = exts[TRIAL].hooks
+    if on_[H_CONNECT].on { for r in 0..min(log_site_n, LOG_SITES) {
+        let q = log_sites[(max(log_site_n - LOG_SITES, 0) + r) % LOG_SITES]
+        fill_connect(TRIAL, q.site[0..q.site_len], q.page[0..q.page_len], q.second)
+        if trial_ask(H_CONNECT) { trial_note(q.site[0..q.site_len]) }
+    } }
+    if on_[H_PACKET].on { for r in 0..min(log_packet_n, LOG_PACKETS) {
+        let q = log_packets[(max(log_packet_n - LOG_PACKETS, 0) + r) % LOG_PACKETS]
+        fill_packet(TRIAL, q)
+        if trial_ask(H_PACKET) {
+            var t: Text = zero
+            format(mut t, "port {q.port}")
+            trial_note(t.buf[0..t.len])
+        }
+    } }
+    if on_[H_FILE].on { for r in 0..min(log_file_n, LOG_FILES) {
+        let q = log_files[(max(log_file_n - LOG_FILES, 0) + r) % LOG_FILES]
+        fill_file(TRIAL, q.name[0..q.name_len], q.erase, q.size, q.second)
+        if trial_ask(H_FILE) { trial_note(q.name[0..q.name_len]) }
+    } }
+    if on_[H_SECOND].on {
+        ext_cell(TRIAL, exts[TRIAL].hooks[H_SECOND].event, uptime())
+        _ = trial_ask(H_SECOND)
+    }
+}
+fn trial_clear() {
+    if trial.done { for c in 0..XCELLS { xmem[TRIAL][c] = 0 } }
+    trial = zero
+}
+fn plug_remove(k: 0..PLUGS) {
+    plug_store(k)
+    plugs[k].on = false
+    plug_refresh_hooks()
+    exts[k].on = false
+    for c in 0..XCELLS { xmem[k][c] = 0 }  // no trace left of what it saw
+}
+const HEX_ = "0123456789abcdef"
+fn nibble_(v: 0..16) -> u8 { return HEX_[v] }
+fn plug_save() {                           // consents: digest and name, one line per extension
+    let i = fs_create(PLUG_LIST) else return
+    var n: 0..=FSIZE = 0
+    for k in 0..PLUGS {
+        if not plugs[k].on or n + 100 > FSIZE { continue }
+        for b in plugs[k].hash {
+            if n + 2 > FSIZE { break }
+            io_buf[n] = nibble_(b >> 4)
+            io_buf[n + 1] = nibble_(b & 15)
+            n += 2
+        }
+        if n + 26 > FSIZE { break }
+        io_buf[n] = ' '
+        n += 1
+        for c in plugs[k].name[0..plugs[k].name_len] { if n < FSIZE {
+            io_buf[n] = c
+            n += 1
+        } }
+        if n < FSIZE {
+            io_buf[n] = '\n'
+            n += 1
+        }
+    }
+    _ = fs_write(i, n)
+    refresh(App.Files)
+}
+// At startup: reloads the accepted extensions, if not one byte of their text changed.
+fn plug_boot() {
+    let list = fs_find(PLUG_LIST) else return
+    let n = fs_read(list) else return
+    var lines: [PLUGS][100]u8 = zero
+    var lens: [PLUGS]0..=100 = zero
+    var row: 0..=PLUGS = 0
+    for c in io_buf[0..n] {
+        if row >= PLUGS { break }
+        if c == '\n' { row += 1 } else if lens[row] < 100 {
+            lines[row][lens[row]] = c
+            lens[row] += 1
+        }
+    }
+    for r in 0..PLUGS {
+        let l = lens[r]
+        if l < 66 { continue }
+        let i = fs_find(lines[r][65..l]) else continue
+        if not plug_compile(i) { continue }
+        let h = reveal(plug_hash)
+        var same_ = true
+        for b in 0..32 { if lines[r][b * 2] != nibble_(h[b] >> 4) or lines[r][b * 2 + 1] != nibble_(h[b] & 15) { same_ = false } }
+        if not same_ {
+            announce("", files[i].name[0..files[i].name_len], " has changed: your consent must be given again", "")
+            continue
+        }
+        if plug_install(i) { print("extension: {exts[plug_slot(i)].proofs} proofs, loaded") }
+    }
+    plug_ok = false
+}
+fn plug_slot(i: 0..FILES) -> 0..PLUGS { return clamp(plug_of(i)) }
+
+// ---------------------------------------------------------------- the Extensions application
+var plug_list: [FILES]0..FILES = zero      // files that are extensions
+var plug_n: 0..=FILES = 0
+var plug_scan_due: bool = true
+var plug_sel: 0..=FILES = FILES
+var plug_ask: bool = false                 // consent is being asked
+var plug_busy: bool = false                // the studio is running a program: no examination
+var card_ok: bool = false
+var card_why: Text = zero
+var card_about: Text = zero
+var card_hooks: [HOOKS]bool = zero
+var card_work: [HOOKS]u64 = zero
+var card_proofs: u32 = 0
+var card_cells: u32 = 0
+var card_to: [HOOKS]u8 = zero              // where the things it sees go
+var card_past: bool = false
+var card_keeps: bool = false
+var card_stale: bool = false               // the active version is not the one on the disk
+const PLUG_SEES: [HOOKS]str = [
+    "See the name of each site requested, and refuse it",
+    "See the size and destination of each packet, and refuse it",
+    "See each key you type, and ignore it",
+    "See the name of each file written or deleted, and block it",
+    "Run once per second",
+    "Choose the place and size of windows",
+    "See the time of each drawn frame"]
+const PLUG_LEFT = 210
+fn plug_redraw() { refresh(App.Plugs) }
+fn plug_scan() {
+    plug_scan_due = false
+    plug_n = 0
+    for i in 0..FILES {
+        if not files[i].used or not has_suffix(files[i], ".bn") { continue }
+        let n = fs_read(i) else continue
+        if module_uses(io_buf[0..n]) and plug_n < FILES {
+            plug_list[plug_n] = i
+            plug_n += 1
+        }
+    }
+    var known_ = false
+    for q in plug_list[0..plug_n] { if q == plug_sel { known_ = true } }
+    if not known_ {
+        plug_sel = if plug_n > 0 { plug_list[0] } else { FILES }
+        plug_ask = false
+    }
+}
+// Examines the chosen extension to show its permissions and proofs.
+fn plug_study() {
+    card_ok = false
+    trial_clear()
+    card_why = zero
+    card_about = zero
+    plug_redraw()
+    if plug_sel >= FILES { return }
+    plug_busy = vm_alive()
+    if plug_busy { return }
+    card_ok = plug_compile(plug_sel)
+    card_why = ext_why
+    card_hooks = hook_seen
+    for h in 0..HOOKS {
+        let i = inst_called(HOOK_START[h])
+        card_work[h] = if card_ok and hook_seen[h] { costs[i].work } else { 0 }
+    }
+    card_to = ext_to
+    card_past = ext_past
+    card_keeps = kept.n > 0
+    card_proofs = proof_n
+    card_cells = clamp(data_n)
+    // presentation: the first comment lines
+    var p: 0..=SRC = user_at
+    while p + 3 < SRC and card_about.len < 200 {
+        if bsrc[p] != '/' or bsrc[p + 1] != '/' { break }
+        p += 2
+        while p < SRC and bsrc[p] != '\n' {
+            text_push(mut card_about, bsrc[p])
+            p += 1
+        }
+        if p < SRC { p += 1 }
+    }
+    let k = plug_of(plug_sel)
+    card_stale = false
+    if k < PLUGS { if not same_hash(plugs[k].hash, reveal(plug_hash)) { card_stale = true } }
+}
+fn same_hash(a: [32]u8, b: [32]u8) -> bool from a, b {
+    for i in 0..32 { if a[i] != b[i] { return false } }
+    return true
+}
+fn plug_show(i: 0..FILES) {                // opens the application on this file
+    plug_sel = i
+    plug_ask = false
+    plug_scan_due = true
+    open_app(App.Plugs)
+}
+// Text over several lines; returns the next height.
+fn paragraph(x: i32, y0: i32, w: i32, t: Text, c: u32) -> i32 {
+    var y: i32 = y0
+    var from: 0..=240 = 0
+    while from < t.len {
+        while from < t.len and t.buf[from] == ' ' { from += 1 }
+        var end: 0..=240 = from
+        var stop_: 0..=240 = from
+        while end < t.len {
+            while end < t.len and t.buf[end] == ' ' { end += 1 }
+            while end < t.len and t.buf[end] != ' ' { end += 1 }
+            if from <= end and text_width(Font.Ui, t.buf[from..end]) > w and stop_ > from { break }
+            stop_ = end
+        }
+        if stop_ <= from { break }
+        text(Font.Ui, x, y, t.buf[from..stop_], c)
+        from = stop_
+        y = clamp(y + 20)
+    }
+    return y
+}
+fn per_micro() -> 1..=1000000 { return clamp(clamp(cycles() - boot_start, 0..=1000000000000000) / clamp(ticks, 1..=1000000000000) / 10000) }
+fn micros(t: Text, c: u64) -> Text {       // cycles -> microseconds, from the clock
+    var o = t
+    let tenth = clamp(c, 0..=1000000000000) * 10 / per_micro()
+    format(mut o, "{tenth / 10}.{tenth % 10} µs")
+    return o
+}
+fn plugs_draw(x: Px, y: Px, w: Px, h: Px) {
+    fill_rect(x, y, PLUG_LEFT, h, 0xFFECE7DD)
+    fill_rect(x + PLUG_LEFT, y, 1, h, LINE)
+    text(Font.Small, x + 16, y + 12, "Extensions on this disk", MUTED)
+    var ry: i32 = clamp(y + 34)
+    for r in 0..plug_n {
+        let i = plug_list[r]
+        if r >= 10 { break }
+        let mine = i == plug_sel
+        if mine { round_rect(x + 8, clamp(ry), PLUG_LEFT - 16, 30, 7, PAPER, 255, false) }
+        let k = plug_of(i)
+        let c: u32 = if k >= PLUGS { 0xFFC4BCAD } else if plugs[clamp(k, 0..PLUGS)].broken { BRICK } else { TEAL }
+        disc(x + 24, clamp(ry + 15), 5, c)
+        latin(Font.Ui, x + 38, clamp(ry + 6), files[i].name[0..files[i].name_len], INK)
+        ry = clamp(ry + 32)
+    }
+    let dx = x + PLUG_LEFT + 24
+    let dw = clamp(w - PLUG_LEFT - 48, 100..=1280)
+    if plug_sel >= FILES {
+        text(Font.Ui, dx, y + 24, "No extension. In the studio, start a file with:", INK)
+        text(Font.Mono, dx, y + 50, "import \"extension.bn\"", TEAL)
+        return
+    }
+    let i: 0..FILES = clamp(plug_sel)
+    latin(Font.Big, dx, y + 14, files[i].name[0..files[i].name_len], INK)
+    let k0 = plug_of(i)
+    let bx = clamp(x + w - 144, Px)
+    if plug_ask {
+        plug_consent(clamp(dx), clamp(y + 50), clamp(dw), clamp(y + h))
+        return
+    }
+    if k0 < PLUGS { button(bx, y + 14, 120, 28, "Disable", LINE, INK) } else if card_ok { button(bx, y + 14, 120, 28, "Activate…", TEAL, PAPER) }
+    if k0 == PLUGS and card_ok { button(clamp(bx - 200), y + 14, 90, 28, "Try", LINE, INK) }
+    button(clamp(bx - 100), y + 14, 90, 28, "Edit", LINE, INK)
+    var cy: i32 = paragraph(dx, y + 54, dw, card_about, INK)
+    cy = clamp(cy + 8)
+    if plug_busy {
+        text(Font.Ui, dx, cy, "Stop the running program in the studio first.", BRICK)
+        return
+    }
+    if not card_ok {
+        text(Font.Bold, dx, cy, "Refused", BRICK)
+        _ = paragraph(dx, clamp(cy + 22), dw, card_why, INK)
+        return
+    }
+    if k0 == PLUGS {
+        text(Font.Bold, dx, cy, "Proven before it ever runs", TEAL)
+        cy = clamp(cy + 24)
+        for q in 0..HOOKS { if card_hooks[q] {
+            text(Font.Mono, dx, cy, HOOK_NAME[q], INK)
+            var t: Text = zero
+            format(mut t, "at most {card_work[q]} instructions per event")
+            label(Font.Ui, clamp(dx + 110), clamp(cy - 1), t, INK)
+            cy = clamp(cy + 22)
+        } }
+        var t: Text = zero
+        format(mut t, "Memory: {card_cells * 8 / 1024 + 1} KiB, fixed in advance.   Safety proofs: {card_proofs}.")
+        label(Font.Ui, dx, cy, t, INK)
+        if trial.done { trial_draw(clamp(dx), clamp(cy + 36), clamp(dw), clamp(y + h)) }
+        return
+    }
+    // active extension: its numbers, then what it costs
+    let k: 0..PLUGS = clamp(k0)
+    if plugs[k].broken { text(Font.Bold, dx, cy, "Cut off: it made a fault. Disable it, then fix it.", BRICK) } else if card_stale { text(Font.Ui, dx, cy, "The file has changed: the active version is the one you accepted.", BRICK) } else { text(Font.Bold, dx, cy, "Active", TEAL) }
+    cy = clamp(cy + 28)
+    cy = board_draw(k, dx, cy, clamp(dw), clamp(y + h - 56))
+    if h < 260 { return }
+    var t: Text = zero
+    format(mut t, "{plugs[k].events} events, {plugs[k].blocked} refused")
+    label(Font.Small, dx, y + h - 46, t, MUTED)
+    t = zero
+    text_str(mut t, "time per event: ")
+    t = micros(t, plugs[k].spent / max(plugs[k].events, 1))
+    text_str(mut t, " on average, ")
+    t = micros(t, plugs[k].most)
+    text_str(mut t, " at most")
+    label(Font.Small, dx, y + h - 28, t, MUTED)
+}
+// An extension's panel: its lines, its text, its chart. Returns the next height.
+fn board_draw(k: 0..XSLOTS, x: i32, y0: i32, w: Px, bottom: i32) -> i32 {
+    var cy: i32 = y0
+    for r in 0..8 {
+        let b = exts[k].board + r * 3
+        if b + 2 >= XCELLS { break }
+        if xmem[k][b + 1] == 0 { continue }
+        label(Font.Ui, x, cy, ext_read(k, xmem[k][b], xmem[k][b + 1]), INK)
+        var t: Text = zero
+        text_nat(mut t, xmem[k][b + 2])
+        label(Font.Bold, clamp(x + 220), cy, t, INK)
+        cy = clamp(cy + 24)
+    }
+    let q = exts[k].told
+    if q + 240 < XCELLS { if xmem[k][q + 240] > 0 {
+        text(Font.Ui, x, cy, "last case", MUTED)
+        label(Font.Ui, clamp(x + 220), cy, ext_read(k, q, xmem[k][q + 240]), INK)
+        cy = clamp(cy + 24)
+    } }
+    let e = exts[k].kind
+    if e < XCELLS { if xmem[k][e] > 0 and bottom - cy > 80 {
+        bars_draw(k, x, clamp(cy + 6), w, clamp(min(bottom - cy - 6, 190)), xmem[k][e] == 1)
+        cy = bottom
+    } }
+    return cy
+}
+// Short number: 950, 12 k, 3 M
+fn short_number(mut t: Text, v: u64) {
+    if v < 10000 { text_nat(mut t, v) } else if v < 10000000 { format(mut t, "{v / 1000} k") } else if v < 10000000000 { format(mut t, "{v / 1000000} M") } else { format(mut t, "{v / 1000000000} G") }
+}
+fn bars_draw(k: 0..XSLOTS, x: i32, y: i32, w: Px, h: i32, powers: bool) {
+    let at = exts[k].bars
+    let ti = exts[k].title
+    if at + BARS_N > XCELLS or ti + 1 >= XCELLS { return }
+    var first: 0..BARS_N = BARS_N - 1
+    var last: 0..BARS_N = 0
+    var top_: u64 = 0
+    for i in 0..BARS_N {
+        let v = xmem[k][at + i]
+        if v == 0 { continue }
+        first = min(first, i)
+        last = max(last, i)
+        top_ = max(top_, v)
+    }
+    label(Font.Small, x, y, ext_read(k, xmem[k][ti], xmem[k][ti + 1]), MUTED)
+    if top_ == 0 { return }
+    let n: 1..=BARS_N = clamp(last - first + 1)
+    let step_ = min(w / n, 64)
+    let floor_ = clamp(y + h - 20, i32)
+    let room = clamp(h - 60, 1..=720)
+    for i in 0..n {
+        let v = xmem[k][at + first + i] else 0
+        let tall = clamp(clamp(v, 0..=0xFFFFFFFFFFFF) * room / clamp(top_, 1..=0xFFFFFFFFFFFF), 0..=720)
+        let bx = clamp(x + i * step_, i32)
+        if v > 0 { round_rect(bx, clamp(floor_ - max(tall, 3)), clamp(max(step_ - 4, 3)), clamp(max(tall, 3)), 3, TEAL, 255, false) }
+        if step_ >= 26 {
+            var t: Text = zero
+            if v > 0 {
+                short_number(mut t, v)
+                text_center(Font.Small, bx, clamp(floor_ - max(tall, 3) - 17), clamp(max(step_ - 4, 3)), t.buf[0..t.len], INK)
+            }
+            t = zero
+            let mark_: u64 = if not powers { first + i } else if first + i == 0 { 0 } else { wrap(1 << (first + i - 1 & 63), u64) }
+            short_number(mut t, mark_)
+            text_center(Font.Small, bx, clamp(floor_ + 4), clamp(max(step_ - 4, 3)), t.buf[0..t.len], MUTED)
+        }
+    }
+    fill_rect(clamp(x), clamp(floor_), clamp(n * step_ - 4), 1, LINE)
+}
+fn trial_draw(x: Px, y: Px, w: Px, bottom: Px) {
+    fill_rect(x, y - 10, w, 1, LINE)
+    text(Font.Bold, x, y, "Dry run: nothing was applied", TEAL)
+    var t: Text = zero
+    if trial.broken { text_str(mut t, "It made a fault.") } else if trial.seen == 0 { text_str(mut t, "No events to replay. Keystrokes are never recorded.") } else if trial.refused == 0 { format(mut t, "Over your last {trial.seen} events, it would have refused nothing.") } else {
+        format(mut t, "Over your last {trial.seen} events, it would have refused {trial.refused}: {trial.names}")
+    }
+    let cy = paragraph(x, clamp(y + 24), w, t, INK)
+    _ = board_draw(TRIAL, x, clamp(cy + 6), w, bottom)
+}
+const YES_AT = 46                          // consent buttons, counted from the bottom
+fn chip(x: i32, y: i32, s: str, bg: u32, fg: u32) -> i32 {
+    let w = clamp(text_width(Font.Small, s), 0..=400) + 16
+    round_rect(x, y, w, 20, 6, bg, 255, false)
+    text(Font.Small, clamp(x + 8), clamp(y + 2), s, fg)
+    return clamp(x + w + 6)
+}
+fn promise(x: Px, y: i32, w: Px, s: str, c: u32) -> i32 {
+    disc(clamp(x + 6), clamp(y + 8), 3, c)
+    var t: Text = zero
+    text_str(mut t, s)
+    return clamp(paragraph(clamp(x + 20), y, clamp(w - 20), t, INK) + 2)
+}
+fn plug_consent(x: Px, y: Px, w: Px, bottom: Px) {
+    text(Font.Bold, x, y, "What it sees, and where it goes", INK)
+    var cy: i32 = clamp(y + 26)
+    for q in 0..HOOKS { if card_hooks[q] {
+        disc(clamp(x + 6), clamp(cy + 8), 3, AMBER)
+        text(Font.Ui, clamp(x + 20), cy, PLUG_SEES[q], INK)
+        cy = clamp(cy + 22)
+        if q != H_SECOND {
+            var cx: i32 = clamp(x + 20)
+            if card_to[q] & TO_SCREEN != 0 { cx = chip(cx, cy, "shown here", 0xFFDCE8E4, INK) }
+            if card_to[q] & TO_ANSWER != 0 { cx = chip(cx, cy, "used to reply", 0xFFDCE8E4, INK) }
+            if card_to[q] & TO_DISK != 0 { cx = chip(cx, cy, "kept on disk", 0xFFF3DDB8, INK) }
+            if card_to[q] == 0 { cx = chip(cx, cy, "forgotten at once", 0xFFECE7DD, MUTED) }
+            cy = clamp(cy + 28)
+        }
+    } }
+    cy = clamp(cy + 4)
+    text(Font.Bold, x, cy, "Proven for this version", INK)
+    cy = clamp(cy + 24)
+    cy = promise(x, cy, w, "cannot send anything, read your files, or touch the system", TEAL)
+    if card_hooks[H_KEY] { cy = promise(x, cy, w, "what you type influences neither the network nor the disk", TEAL) }
+    if card_hooks[H_FILE] { cy = promise(x, cy, w, "your file names do not influence the network", TEAL) }
+    if card_hooks[H_CONNECT] or card_hooks[H_PACKET] {
+        cy = if card_past { promise(x, cy, w, "warning: its refusals also depend on what came before. A site could infer part of your browsing from them.", BRICK) } else { promise(x, cy, w, "each refusal depends only on the current request, not on your past visits", TEAL) }
+    }
+    button(x, clamp(bottom - YES_AT), 120, 30, "Authorize", TEAL, PAPER)
+    button(clamp(x + 132), clamp(bottom - YES_AT), 100, 30, "Cancel", LINE, INK)
+    text(Font.Small, clamp(x + 248), clamp(bottom - YES_AT + 7), "If the file changes, consent will be asked again.", MUTED)
+}
+fn plugs_click(px: Px, py: Px, w: Px, h: Px) {
+    let yes = h - YES_AT
+    if px < PLUG_LEFT {
+        if py < 34 { return }
+        let r = (py - 34) / 32
+        if r < plug_n and r < FILES {
+            plug_sel = plug_list[r]
+            plug_ask = false
+            plug_study()
+        }
+        return
+    }
+    if plug_sel >= FILES { return }
+    let i: 0..FILES = clamp(plug_sel)
+    if plug_ask {
+        let x = PLUG_LEFT + 24
+        if inside(px, py, x, yes, 120, 30) {
+            plug_ask = false
+            if vm_alive() { ide_stop() }
+            if plug_compile(i) { if plug_install(i) {
+                plug_save()
+                announce("", files[i].name[0..files[i].name_len], " is active", "")
+            } }
+            let why = ext_why
+            plug_study()
+            if why.len > 0 and plug_of(i) == PLUGS {
+                card_ok = false
+                card_why = why
+            }
+        }
+        if inside(px, py, x + 132, yes, 100, 30) { plug_ask = false }
+        plug_redraw()
+        return
+    }
+    if inside(px, py, w - 144, 14, 120, 28) {
+        let k = plug_of(i)
+        if k < PLUGS {
+            plug_remove(k)
+            trace_gone(i)
+            plug_save()
+            plug_study()
+        } else if card_ok { plug_ask = true }
+    }
+    if inside(px, py, w - 344, 14, 90, 28) and plug_of(i) == PLUGS and card_ok and not vm_alive() { if plug_compile(i) { plug_try() } }
+    if inside(px, py, w - 244, 14, 90, 28) { edit_file(i) }
+    plug_redraw()
+}
+// Measurements: check and install traffic.bn, then present packets to it.
+fn plug_bench() {
+    let i = fs_find("traffic.bn") else return
+    if vm_alive() or plug_of(i) < PLUGS { return }
+    var t = cycles()
+    for _ in 0..5 { _ = plug_compile(i) }
+    perf_note("traffic.bn verified", t, files[i].size, 5)
+    t = cycles()
+    if not plug_install(i) { return }
+    perf_note("traffic.bn translated and installed", t, 0, 1)
+    let k = plug_slot(i)
+    let e = exts[k].hooks[H_PACKET].event
+    ext_cell(k, e + 3, 443)
+    t = cycles()
+    for _ in 0..20000 { _ = ext_call(k, H_PACKET) }
+    perf_note("one packet judged by an extension", t, 0, 20000)
+    plug_remove(k)
+}
+// Terminal command `extensions`
+fn plug_report() {
+    var any = false
+    for k in 0..PLUGS {
+        if not plugs[k].on { continue }
+        any = true
+        var t: Text = zero
+        text_str(mut t, "  ")
+        text_str(mut t, plugs[k].name[0..plugs[k].name_len])
+        format(mut t, if plugs[k].broken { "  cut off" } else { "  active" })
+        format(mut t, ", {plugs[k].events} events, {plugs[k].blocked} refused, ")
+        t = micros(t, plugs[k].spent / max(plugs[k].events, 1))
+        text_str(mut t, " on average")
+        say(t)
+    }
+    if not any { say_str("  no active extension: open the Extensions app, or F12") }
+}
+
+// ---------------------------------------------------------------- command `trace`
+// trace d.micros                 a question to the system: the answer is a chart that fills in live
+// trace p.size if p.incoming     with a condition
+// The question becomes an extension, trace.bn, proven like the others. Typing it is consent.
+const TRACE_FILE = "trace.bn"
+fn trace_gone(i: 0..FILES) { if bytes_equal(files[i].name[0..files[i].name_len], TRACE_FILE) and fs_delete(i) { plug_scan_due = true } }
+fn trace_stop() {
+    if let i = fs_find(TRACE_FILE) {
+        let k = plug_of(i)
+        if k < PLUGS {
+            plug_remove(k)
+            plug_save()
+        }
+        trace_gone(i)
+    }
+}
+fn trace(question: []u8) {
+    var split_ = question.len
+    for i in 0..question.len { if i + 4 <= question.len { if question[i..i + 4] == " if " { split_ = min(split_, i) } } }
+    let kind_ = question[0] else ' '
+    let head = match kind_ {
+        'c' => "fn on_connect(c: Connection) -> Verdict {{\n"
+        'p' => "fn on_packet(p: Packet) -> Verdict {{\n"
+        'k' => "fn on_key(k: Keypress) -> Verdict {{\n"
+        'a' => "fn on_file(a: FileAction) -> Verdict {{\n"
+        'd' => "fn on_draw(d: Drawing) {{\n"
+        else => ""
+    }
+    if question.len < 3 or head.len == 0 {
+        say_str("  trace d.micros               time of each frame")
+        say_str("  trace p.size if p.incoming   size of received packets")
+        say_str("  trace c.site.len             length of site names")
+        say_str("  trace a.size                 size of written files")
+        say_str("  trace stop                   stop")
+        return
+    }
+    trace_stop()
+    var t: Text = zero
+    for c in question[0..split_] { if c != '"' and c != '\\' and c != '{' and c != '}' { text_push(mut t, c) } }
+    var n: 0..=FSIZE = 0
+    n = trace_put(n, "// Question asked in the terminal.\nimport \"extension.bn\"\n")
+    n = trace_put(n, head)
+    if split_ + 4 <= question.len {
+        n = trace_put(n, "    if not (")
+        n = trace_put(n, question[split_ + 4..question.len])
+        n = trace_put(n, if kind_ == 'd' { ") {{ return }}\n" } else { ") {{ return Verdict.Allow }}\n" })
+    }
+    n = trace_put(n, "    measure(\"")
+    n = trace_put(n, t.buf[0..t.len])
+    n = trace_put(n, "\", clamp(")
+    n = trace_put(n, question[0..split_])
+    n = trace_put(n, if kind_ == 'd' { "))\n}}\n" } else { "))\n    return Verdict.Allow\n}}\n" })
+    let i = fs_create(TRACE_FILE) else return
+    if not fs_write(i, n) { return }
+    file_changed(i)
+    if vm_alive() { ide_stop() }
+    if plug_compile(i) { if plug_install(i) {
+        plug_save()
+        plug_show(i)
+        say_str("  proven, and running. `trace stop` to stop it.")
+        return
+    } }
+    tint("  refused: ", 3)
+    say(ext_why)
+    trace_gone(i)
+}
+fn trace_put(at: 0..=FSIZE, s: []u8) -> 0..=FSIZE {        // appends s, UTF-8, to io_buf in Latin-1
+    var n = at
+    var hi: u8 = 0
+    for c in s {
+        if n >= FSIZE { break }
+        if c >= 0xC0 {
+            hi = c
+            continue
+        }
+        io_buf[n] = if c >= 0x80 { wrap((hi & 3) << 6 | c & 63) } else { c }
+        n += 1
+    }
+    return n
+}

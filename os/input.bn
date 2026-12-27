@@ -1,0 +1,125 @@
+// BorneOS: keyboard and mouse, raw bytes -> events
+import "keymaps.bn"
+
+enum Key { Char(c: u8), Ctrl(c: u8), Enter, Back, Tab, Esc, Up, Down, Left, Right, Home, End, Delete, PageUp, PageDown, F(n: 1..=12) }
+var held: [8]bool = zero                   // left, right, up, down, space, enter: real state of the keys
+
+keep var layout_us: bool = true
+var shift: bool = false
+var ctrl: bool = false
+var altgr: bool = false
+var caps: bool = false
+var extended: bool = false
+
+var mouse_x: 0..W = W / 2
+var mouse_y: 0..H = H / 2
+var mouse_down: bool = false
+var mouse_pkt: [4]u8 = zero
+var mouse_n: 0..4 = 0
+var wheel: i32 = 0
+var mouse_time: u64 = 0
+
+fn next_key() -> ?Key {
+    while true {
+        let raw = next_scancode() else return none
+        if raw == 0xE0 {
+            extended = true
+            continue
+        }
+        let ext = extended
+        extended = false
+        let code = raw & 127
+        let down = raw < 128
+        match code {
+            0x2A, 0x36 => {
+                if not ext { shift = down }
+                continue
+            }
+            0x1D => {
+                ctrl = down
+                continue
+            }
+            0x38 => {
+                if ext { altgr = down }
+                continue
+            }
+            0x4B => held[0] = down
+            0x4D => held[1] = down
+            0x48 => held[2] = down
+            0x50 => held[3] = down
+            0x39 => held[4] = down
+            0x1C => held[5] = down
+            else => { }
+        }
+        if not down { continue }
+        match code {
+            0x3A => {
+                caps = not caps
+                continue
+            }
+            0x1C => return Key.Enter
+            0x0E => return Key.Back
+            0x0F => return Key.Tab
+            0x01 => return Key.Esc
+            0x3B..0x45 => return Key.F(clamp(code - 0x3A))
+            0x57 => return Key.F(11)
+            0x58 => return Key.F(12)
+            else => { }
+        }
+        if ext {
+            match code {
+                0x48 => return Key.Up
+                0x50 => return Key.Down
+                0x4B => return Key.Left
+                0x4D => return Key.Right
+                0x47 => return Key.Home
+                0x4F => return Key.End
+                0x49 => return Key.PageUp
+                0x51 => return Key.PageDown
+                0x53 => return Key.Delete
+                0x35 => return Key.Char('/')
+                else => continue
+            }
+        }
+        var c = if layout_us { US[code] else 0 } else { FR[code] else 0 }
+        let up = shift != (caps and c >= 'a' and c <= 'z')
+        if up { c = if layout_us { US_SHIFT[code] else 0 } else { FR_SHIFT[code] else 0 } }
+        if altgr and not layout_us { c = FR_ALTGR[code] else 0 }
+        if c == 0 or c >= 256 { continue }
+        if ctrl { return Key.Ctrl(clamp(c)) }
+        return Key.Char(clamp(c))
+    }
+}
+
+enum MouseEvent { None, Moved, Pressed, Released }
+
+fn next_mouse() -> MouseEvent {
+    while true {
+        let b = next_mouse_byte() else return MouseEvent.None
+        // resynchronisation: 50 ms of silence, or first invalid byte
+        if ticks > mouse_time and ticks - mouse_time > 5 { mouse_n = 0 }
+        mouse_time = ticks
+        if mouse_n == 0 and (b & 8 == 0 or b & 0xC0 != 0) { continue }
+        mouse_pkt[mouse_n] = b
+        if mouse_n < (if has_wheel { 3 } else { 2 }) {
+            mouse_n = clamp(mouse_n + 1)
+            continue
+        }
+        mouse_n = 0
+        if has_wheel {
+            let z = mouse_pkt[3] & 15
+            if z != 0 { wheel = clamp(wheel + (if z > 7 { z - 16 } else { z })) }
+        }
+        let f = mouse_pkt[0]
+        let dx = mouse_pkt[1] - (if f & 16 != 0 { 256 } else { 0 })
+        let dy = mouse_pkt[2] - (if f & 32 != 0 { 256 } else { 0 })
+        mouse_x = clamp(mouse_x + dx)
+        mouse_y = clamp(mouse_y - dy)
+        let now = f & 1 != 0
+        if now != mouse_down {
+            mouse_down = now
+            return if now { MouseEvent.Pressed } else { MouseEvent.Released }
+        }
+        return MouseEvent.Moved
+    }
+}

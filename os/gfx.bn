@@ -1,0 +1,418 @@
+// BorneOS: drawing. Everything goes through `back`, then only the modified areas reach the screen.
+const W = 1280
+const H = 720
+
+// Palette
+const INK = 0xFF1B2A30
+const PAPER = 0xFFF4F1EA
+const SAND = 0xFFE6E0D4
+const LINE = 0xFFD2CABB
+const MUTED = 0xFF7B8486
+const AMBER = 0xFFF2A33A
+const TEAL = 0xFF2F8F83
+const BRICK = 0xFFD4573B
+const NIGHT = 0xFF10212A
+const SKY = 0xFF4E8FB8
+const PLUM = 0xFF8A5A83
+const WHITE = 0xFFFFFFFF
+
+type Px = -4000..=4000                    // screen coordinate, margin included
+
+enum Font { Ui, Bold, Big, Mono, Small }
+
+struct Rect { x0: 0..=W, y0: 0..=H, x1: 0..=W, y1: 0..=H }
+
+var back: [H][W]u32 = zero
+var wall: [H][W]u32 = zero
+var clip: Rect = Rect(x0: 0, y0: 0, x1: W, y1: H)
+var dirty: Rect = Rect(x0: 0, y0: 0, x1: W, y1: H)
+var shadow_tab: [1300]u8 = zero
+
+fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    return Rect(x0: clamp(x), y0: clamp(y), x1: clamp(x + w), y1: clamp(y + h))
+}
+fn empty(r: Rect) -> bool { return r.x0 >= r.x1 or r.y0 >= r.y1 }
+fn unite(a: Rect, b: Rect) -> Rect {
+    if empty(a) { return b }
+    if empty(b) { return a }
+    return Rect(x0: min(a.x0, b.x0), y0: min(a.y0, b.y0), x1: max(a.x1, b.x1), y1: max(a.y1, b.y1))
+}
+fn damage(x: i32, y: i32, w: i32, h: i32) {
+    let r = rect(x, y, w, h)
+    dirty = unite(dirty, r)
+}
+fn set_clip(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    let old = clip
+    let r = rect(x, y, w, h)
+    clip = Rect(x0: max(r.x0, old.x0), y0: max(r.y0, old.y0), x1: min(r.x1, old.x1), y1: min(r.y1, old.y1))
+    return old
+}
+
+fn mix(d: u32, s: u32, alpha: u8) -> u32 {
+    let a = alpha + (alpha >> 7)
+    let n = 256 - a
+    let rb = ((s & 0xFF00FF) * a + (d & 0xFF00FF) * n) >> 8 & 0xFF00FF
+    let g = ((s >> 8 & 255) * a + (d >> 8 & 255) * n) & 0xFF00
+    return 0xFF000000 | rb | g
+}
+
+fn fill_rect(x: i32, y: i32, w: i32, h: i32, c: u32) {
+    let x0 = max(x, clip.x0)
+    let y0 = max(y, clip.y0)
+    let x1 = min(x + w, clip.x1)
+    let y1 = min(y + h, clip.y1)
+    for j in y0..y1 { for i in x0..x1 { back[j][i] = c } }
+}
+fn tint_rect(x: i32, y: i32, w: i32, h: i32, c: u32, alpha: u8) {
+    let x0 = max(x, clip.x0)
+    let y0 = max(y, clip.y0)
+    let x1 = min(x + w, clip.x1)
+    let y1 = min(y + h, clip.y1)
+    for j in y0..y1 { for i in x0..x1 { back[j][i] = mix(back[j][i], c, alpha) } }
+}
+fn plot(x: i32, y: i32, c: u32, alpha: u8) {
+    if clip.x0 <= x < clip.x1 and clip.y0 <= y < clip.y1 { back[y][x] = mix(back[y][x], c, alpha) }
+}
+
+// Rectangle with round corners, smooth edges. top_only: do not round the bottom.
+fn round_rect(x: i32, y: i32, w: i32, h: i32, radius: 0..=64, c: u32, alpha: u8, top_only: bool) {
+    let r = f32(radius)
+    let y0 = max(y, clip.y0)
+    let y1 = min(y + h, clip.y1)
+    for j in y0..y1 {
+        let up = j - y
+        let down = y + h - 1 - j
+        let edge = if top_only { up } else { min(up, down) }
+        var inset: f32 = 0.0
+        if edge < radius {
+            let dy = r - f32(edge) - 0.5
+            inset = r - sqrt(max(r * r - dy * dy, 0.0))
+        }
+        let whole = clamp(int(inset), 0..=64)
+        let part = clamp(int((1.0 - (inset - f32(whole))) * f32(alpha)), u8)
+        plot(clamp(x + whole), clamp(j), c, part)
+        plot(clamp(x + w - 1 - whole), clamp(j), c, part)
+        let x0 = max(x + whole + 1, clip.x0)
+        let x1 = min(x + w - 1 - whole, clip.x1)
+        if alpha == 255 { for i in x0..x1 { back[j][i] = c } } else { for i in x0..x1 { back[j][i] = mix(back[j][i], c, alpha) } }
+    }
+}
+fn disc(cx: i32, cy: i32, radius: 1..=200, c: u32) {
+    let r = f32(radius)
+    for j in max(cy - radius - 1, clip.y0)..min(cy + radius + 2, clip.y1) {
+        for i in max(cx - radius - 1, clip.x0)..min(cx + radius + 2, clip.x1) {
+            let dx = f32(i - cx)
+            let dy = f32(j - cy)
+            let d = r + 0.5 - sqrt(dx * dx + dy * dy)
+            if d >= 1.0 { back[j][i] = c } else if d > 0.0 { back[j][i] = mix(back[j][i], c, clamp(int(d * 255.0))) }
+        }
+    }
+}
+// Thick line with round ends (distance to the segment).
+fn stroke(ax: f32, ay: f32, bx: f32, by: f32, width: f32, c: u32) {
+    let pad = width + 2.0
+    let lx = bx - ax
+    let ly = by - ay
+    let len2 = max(lx * lx + ly * ly, 0.0001)
+    let x0 = max(int(min(ax, bx) - pad), clip.x0)
+    let x1 = min(int(max(ax, bx) + pad), clip.x1)
+    let y0 = max(int(min(ay, by) - pad), clip.y0)
+    let y1 = min(int(max(ay, by) + pad), clip.y1)
+    for j in y0..y1 {
+        for i in x0..x1 {
+            let px = f32(i) + 0.5 - ax
+            let py = f32(j) + 0.5 - ay
+            let t = min(max((px * lx + py * ly) / len2, 0.0), 1.0)
+            let dx = px - t * lx
+            let dy = py - t * ly
+            let d = width * 0.5 + 0.5 - sqrt(dx * dx + dy * dy)
+            if d >= 1.0 { back[j][i] = c } else if d > 0.0 { back[j][i] = mix(back[j][i], c, clamp(int(d * 255.0))) }
+        }
+    }
+}
+
+fn init_shadow() {
+    for i in 0..shadow_tab.len {
+        let d = 1.0 - sqrt(f32(i)) / 26.0
+        shadow_tab[i] = if d > 0.0 { clamp(int(d * d * 95.0)) } else { 0 }
+    }
+}
+fn shadow(x: i32, y: i32, w: i32, h: i32) {
+    let by = y + 12
+    let ey = y + h - 1
+    for j in max(y - 14, clip.y0)..min(y + h + 26, clip.y1) {
+        let dy = min(if j < by { by - j } else if j > ey { j - ey } else { 0 }, 60)
+        if j >= y + 10 and j < y + h - 10 {        // beside the window: two strips, never the inside
+            shadow_row(clamp(j), max(x - 20, clip.x0), min(x, clip.x1), x, w, dy * dy)
+            shadow_row(clamp(j), clamp(max(x + w, clip.x0)), clamp(min(x + w + 20, clip.x1)), x, w, dy * dy)
+        } else { shadow_row(clamp(j), max(x - 20, clip.x0), clamp(min(x + w + 20, clip.x1)), x, w, dy * dy) }
+    }
+}
+fn shadow_row(j: 0..H, from: i32, to: i32, x: i32, w: i32, row2: 0..=3600) {
+    let bx = x + 6
+    let ex = x + w - 7
+    for i in max(from, 0)..min(to, W) {
+        let dx = min(if i < bx { bx - i } else if i > ex { i - ex } else { 0 }, 60)
+        let a = shadow_tab[dx * dx + row2] else 0
+        if a > 0 { back[j][i] = mix(back[j][i], 0xFF050B0E, a) }
+    }
+}
+
+// ---------------------------------------------------------------- text
+fn font_height(f: Font) -> 0..=30 {
+    return match f {
+        Font.Ui => UI_H
+        Font.Bold => BOLD_H
+        Font.Big => BIG_H
+        Font.Mono => MONO_H
+        Font.Small => SMALL_H
+    }
+}
+fn advance(f: Font, g: 0..GLYPHS) -> u8 {
+    return match f {
+        Font.Ui => F_UI[g]
+        Font.Bold => F_BOLD[g]
+        Font.Big => F_BIG[g]
+        Font.Mono => F_MONO[g]
+        Font.Small => F_SMALL[g]
+    }
+}
+// Inked columns of each line of each glyph: drawing jumps straight from one useful pixel to the next.
+var inked: [5][GLYPHS][32]u32 = zero
+fn ink_setup() {
+    for f in 0..5 {
+        for g in 0..GLYPHS {
+            let k = cut_of(f)
+            for j in 0..k.h {
+                var bits: u32 = 0
+                for i in 0..k.w { if mask_at(f, GLYPHS + (g * k.h + j) * k.w + i) > 0 { bits = bits | 1 << i } }
+                inked[f][g][j] = bits
+            }
+        }
+    }
+}
+struct Cut_ { w: 1..=31, h: 1..=31 }
+fn cut_of(f: 0..5) -> Cut_ {
+    return match f {
+        0 => Cut_(w: UI_W, h: UI_H)
+        1 => Cut_(w: BOLD_W, h: BOLD_H)
+        2 => Cut_(w: BIG_W, h: BIG_H)
+        3 => Cut_(w: MONO_W, h: MONO_H)
+        else => Cut_(w: SMALL_W, h: SMALL_H)
+    }
+}
+fn mask_at(f: 0..5, i: nat) -> u8 {
+    return match f {
+        0 => F_UI[i] else 0
+        1 => F_BOLD[i] else 0
+        2 => F_BIG[i] else 0
+        3 => F_MONO[i] else 0
+        else => F_SMALL[i] else 0
+    }
+}
+fn blit_glyph(mask: []u8, rows: [32]u32, x: i32, y: i32, gw: 1..=31, gh: 1..=31, start: u32, c: u32) {
+    if x >= clip.x1 or x + gw <= clip.x0 { return }
+    for j in max(clip.y0 - y, 0)..min(gh, clip.y1 - y) {
+        var bits = rows[j]
+        let sy = y + j
+        let row = start + j * gw
+        while bits != 0 {
+            let i = ctz(bits)
+            bits = bits & (bits - 1)
+            let sx = x + i
+            if clip.x0 <= sx < clip.x1 and clip.y0 <= sy < clip.y1 {
+                let a = mask[row + i] else 0
+                back[sy][sx] = mix(back[sy][sx], c, a)
+            }
+        }
+    }
+}
+fn glyph(f: Font, x: i32, y: i32, g: 0..GLYPHS, c: u32) {
+    match f {
+        Font.Ui => blit_glyph(F_UI, inked[0][g], x, y, UI_W, UI_H, GLYPHS + g * UI_W * UI_H, c)
+        Font.Bold => blit_glyph(F_BOLD, inked[1][g], x, y, BOLD_W, BOLD_H, GLYPHS + g * BOLD_W * BOLD_H, c)
+        Font.Big => blit_glyph(F_BIG, inked[2][g], x, y, BIG_W, BIG_H, GLYPHS + g * BIG_W * BIG_H, c)
+        Font.Mono => blit_glyph(F_MONO, inked[3][g], x, y, MONO_W, MONO_H, GLYPHS + g * MONO_W * MONO_H, c)
+        Font.Small => blit_glyph(F_SMALL, inked[4][g], x, y, SMALL_W, SMALL_H, GLYPHS + g * SMALL_W * SMALL_H, c)
+    }
+}
+// Latin-1 byte -> glyph number
+fn glyph_of(c: u8) -> 0..GLYPHS {
+    return match c {
+        32..128 => c - 32
+        160..256 => c - 64
+        else => 31
+    }
+}
+// Decodes a UTF-8 character; returns the glyph and its length in bytes.
+struct Decoded { glyph: 0..GLYPHS, size: 1..=4 }
+fn decode(s: []u8, i: nat) -> Decoded {
+    let a = s[i] else 32
+    let b = s[i + 1] else 32
+    let c = s[i + 2] else 32
+    if a < 128 { return Decoded(glyph: glyph_of(a), size: 1) }
+    if a < 0xE0 { return Decoded(glyph: glyph_of(wrap((a & 3) << 6 | b & 63)), size: 2) }
+    let code = (a & 15) << 12 | (b & 63) << 6 | c & 63
+    let g = match code {
+        0x2014 => 192
+        0x2013 => 193
+        0x2026 => 194
+        0x2019 => 195
+        0x2018 => 196
+        0x201C => 197
+        0x201D => 198
+        0x2192 => 199
+        0x2190 => 200
+        0x2191 => 201
+        0x2193 => 202
+        0x2022 => 203
+        0x2713 => 204
+        0x00D7 => 205
+        0x2264 => 206
+        0x2265 => 207
+        else => 31
+    }
+    return Decoded(glyph: g, size: 3)
+}
+fn text(f: Font, x: i32, y: i32, s: []u8, c: u32) {
+    var cx: i32 = x
+    var i = 0
+    while i < s.len {
+        let d = decode(s, i)
+        glyph(f, clamp(cx - 2), y, d.glyph, c)
+        cx = clamp(cx + advance(f, d.glyph))
+        i += d.size
+    }
+}
+fn text_width(f: Font, s: []u8) -> 0..100000 {
+    var w: 0..100000 = 0
+    var i = 0
+    while i < s.len {
+        let d = decode(s, i)
+        w = clamp(w + advance(f, d.glyph))
+        i += d.size
+    }
+    return w
+}
+fn text_center(f: Font, x: i32, y: i32, w: i32, s: []u8, c: u32) {
+    text(f, clamp(x + (w - text_width(f, s)) / 2), y, s, c)
+}
+fn latin(f: Font, x: i32, y: i32, s: []u8, c: u32) {
+    var cx: i32 = x
+    for b in s {
+        let g = glyph_of(b)
+        glyph(f, clamp(cx - 2), y, g, c)
+        cx = clamp(cx + advance(f, g))
+    }
+}
+fn label(f: Font, x: i32, y: i32, t: Text, c: u32) { text(f, x, y, t.buf[0..t.len], c) }
+
+// ---------------------------------------------------------------- wallpaper: contour lines
+var relief: [H][W]f32 = zero
+
+// The relief is smooth: one point in 8 is computed, then a cubic crosses the interval with three additions per point.
+fn relief_at(x: i32, v: f32) -> f32 {
+    let u = f32(x) / 1280.0
+    return 17.0 * (hill(u, v, 0.70, 0.36, 7.5) + 0.75 * hill(u, v, 0.24, 0.72, 11.0) + 0.45 * hill(u, v, 0.93, 0.88, 16.0) + 0.35 * hill(u, v, 0.36, 0.12, 14.0) + 0.05 * v)
+}
+fn make_wallpaper() {
+    var knot: [W / 8 + 3]f32 = zero        // -8, 0, 8 ... W + 8
+    for y in 0..H {
+        let v = f32(y) / 720.0
+        for i in 0..knot.len { knot[i] = relief_at(i * 8 - 8, v) }
+        for i in 0..W / 8 {
+            let a = knot[i]
+            let b = knot[i + 1]
+            let c = knot[i + 2]
+            let d = knot[min(i + 3, knot.len - 1)] 
+            // cubic through the four nodes, on [b, c], step 1/8
+            let k3 = (d - 3.0 * c + 3.0 * b - a) / 6.0
+            let k2 = (a - 2.0 * b + c) / 2.0
+            let k1 = c - b - k2 - k3 
+            let s: f32 = 0.125
+            var p = b
+            var d1 = ((k3 * s + k2) * s + k1) * s
+            var d2 = (6.0 * k3 * s + 2.0 * k2) * s * s
+            let d3 = 6.0 * k3 * s * s * s
+            for q in 0..8 {
+                relief[y][i * 8 + q] = p
+                p += d1
+                d1 += d2
+                d2 += d3
+            }
+        }
+    }
+    var steps: [256]u32 = zero             // shades of the relief
+    for i in 0..256 { steps[i] = mix(0xFF0D1C24, 0xFF24505A, i) }
+    for y in 0..H {
+        let up = max(y - 1, 0)
+        let down = min(y + 1, H - 1)
+        for x in 0..W {
+            let k = relief[y][x]
+            let level = int(k + 0.5)
+            let gap = abs(k - f32(level))
+            var c = steps[clamp(int(k * 0.0424 * 255.0), 0..256)]
+            if gap < 0.1 {                 // close enough to a contour line to look at the slope
+                let gx = relief[y][min(x + 1, W - 1)] - relief[y][max(x - 1, 0)]
+                let gy = relief[down][x] - relief[up][x]
+                let slope = max(sqrt(gx * gx + gy * gy) * 0.5, 0.0008)
+                let strong = level % 5 == 0
+                let reach: f32 = if strong { 1.35 } else { 1.05 }
+                let a = reach - gap / slope                         // distance to the contour line, in pixels
+                if a > 0.0 { c = shade(c, if strong { AMBER } else { 0xFF5FA79D }, min(a, 1.0) * (reach - 0.8)) }
+            }
+            wall[y][x] = c
+        }
+    }
+}
+fn hill(u: f32, v: f32, cx: f32, cy: f32, k: f32) -> f32 {
+    let dx = (u - cx) * 1.6
+    let dy = v - cy
+    let d = (dx * dx + dy * dy) * k
+    return 1.0 / (1.0 + d * (1.0 + 0.35 * d))
+}
+fn shade(a: u32, b: u32, t: f32) -> u32 { return mix(a, b, clamp(int(t * 255.0))) }
+
+fn paint_wallpaper() {
+    for y in clip.y0..clip.y1 { for x in clip.x0..clip.x1 { back[y][x] = wall[y][x] } }
+}
+
+// Sends an area of `back` to the screen.
+fn present(r: Rect) {
+    if r.x0 > r.x1 { return }
+    for y in r.y0..r.y1 { screen_row(y, r.x0, back[y][r.x0..r.x1]) }
+}
+
+// ---------------------------------------------------------------- cursor
+const CURSOR: [19]str = [
+    "X           ", "XX          ", "XoX         ", "XooX        ", "XoooX       ", "XooooX      ", "XoooooX     ",
+    "XooooooX    ", "XoooooooX   ", "XooooooooX  ", "XoooooooooX ", "XooooooXXXXX", "XoooXooX    ", "XooXXooX    ",
+    "XoX  XooX   ", "XX   XooX   ", "X     XooX  ", "      XooX  ", "       XX   "]
+
+var under: [19][12]u32 = zero
+
+// Puts the cursor in `back` (keeping what was under it), then removes it after sending.
+fn stamp_cursor(cx: i32, cy: i32) {
+    for j in 0..19 {
+        let row = CURSOR[j]
+        for i in 0..12 {
+            let x = cx + i
+            let y = cy + j
+            if 0 <= x < W and 0 <= y < H {
+                under[j][i] = back[y][x]
+                let c = row[i] else ' '
+                if c == 'X' { back[y][x] = 0xFF10181C }
+                if c == 'o' { back[y][x] = WHITE }
+            }
+        }
+    }
+}
+fn unstamp_cursor(cx: i32, cy: i32) {
+    for j in 0..19 {
+        for i in 0..12 {
+            let x = cx + i
+            let y = cy + j
+            if 0 <= x < W and 0 <= y < H { back[y][x] = under[j][i] }
+        }
+    }
+}

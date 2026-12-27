@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+/os/build/
+# written by os/build.sh
+/os/docs.bin
+/os/stats.bn

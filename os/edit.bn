@@ -1,0 +1,250 @@
+// BorneOS: file manager and text editor
+var sel_file: 0..=FILES = FILES            // FILES = none
+var last_click: u64 = 0
+
+fn files_draw(x: Px, y: Px, w: Px, h: Px) {
+    var row: 0..=FILES = 0
+    for i in 0..FILES {
+        let f = files[i]
+        if not f.used { continue }
+        let ry = y + 12 + row * 34
+        if ry + 34 > y + h - 52 { break }
+        if i == sel_file { round_rect(x + 10, clamp(ry), w - 20, 32, 7, 0xFFFBE3BC, 255, false) }
+        round_rect(x + 22, clamp(ry + 5), 17, 22, 3, WHITE, 255, false)
+        fill_rect(x + 22, clamp(ry + 20), 17, 4, if has_suffix(f, ".bn") { AMBER } else { TEAL })
+        latin(Font.Ui, x + 52, clamp(ry + 7), f.name[0..f.name_len], INK)
+        var t: Text = zero
+        format(mut t, "{f.size} bytes")
+        label(Font.Small, clamp(x + w - 110), clamp(ry + 9), t, MUTED)
+        row = clamp(row + 1)
+    }
+    fill_rect(x + 1, y + h - 50, w - 2, 1, LINE)
+    button(x + 14, y + h - 40, 90, 28, "Open", if sel_file < FILES { TEAL } else { LINE }, WHITE)
+    button(x + 112, y + h - 40, 90, 28, "New", SAND, INK)
+    button(x + 210, y + h - 40, 100, 28, "Delete", SAND, if sel_file < FILES { BRICK } else { MUTED })
+    text(Font.Small, clamp(x + w - 130), y + h - 34, if disk_ok { "ATA disk online" } else { "no disk" }, MUTED)
+}
+fn has_suffix(f: FileInfo, s: str) -> bool {
+    let n = f.name_len
+    return n >= s.len and bytes_equal(f.name[n - s.len..n], s)
+}
+fn files_click(px: Px, py: Px, w: Px, h: Px) {
+    if py > h - 50 {
+        if inside(px, py, 14, h - 40, 90, 28) and sel_file < FILES { edit_file(sel_file) }
+        if inside(px, py, 112, h - 40, 90, 28) { new_file() }
+        if inside(px, py, 210, h - 40, 100, 28) and sel_file < FILES {
+            if fs_delete(sel_file) { sel_file = FILES }
+        }
+        refresh(App.Files)
+        return
+    }
+    if py < 12 { return }
+    let want = (py - 12) / 34
+    var row: 0..=FILES = 0
+    for i in 0..FILES {
+        if files[i].used {
+            if row == want {
+                let again = sel_file == i and ticks - last_click < 45
+                sel_file = i
+                last_click = ticks
+                if again { edit_file(i) }
+            }
+            row = clamp(row + 1)
+        }
+    }
+    refresh(App.Files)
+}
+fn new_file() {
+    for k in 1..FILES {
+        var t: Text = zero
+        format(mut t, "note{k}.txt")
+        if fs_find(t.buf[0..t.len]) == none {
+            io_buf[0] = '\n'
+            if let i = fs_create(t.buf[0..t.len]) {
+                if not fs_write(i, 1) { return }
+                sel_file = i
+                edit_file(i)
+            }
+            return
+        }
+    }
+}
+
+// ---------------------------------------------------------------- editor
+var doc: [FSIZE]u8 = zero
+var doc_len: 0..=FSIZE = 0
+var doc_cur: 0..=FSIZE = 0
+var doc_file: 0..=FILES = FILES
+var doc_changed: bool = false
+var doc_top: 0..=FSIZE = 0                 // first visible line
+var doc_rows: 1..=60 = 20
+
+fn edit_file(i: 0..FILES) {
+    if has_suffix(files[i], ".bn") {
+        open_app(App.Ide)
+        ide_open_file(i)
+        return
+    }
+    if doc_changed { save_doc() }
+    if doc_changed { return }              // not saved: keep it on the screen
+    let n = fs_open(i) else return
+    for k in 0..n { doc[k] = io_buf[k] }
+    doc_len = n
+    doc_cur = 0
+    doc_top = 0
+    doc_file = i
+    doc_changed = false
+    open_app(App.Edit)
+}
+fn save_doc() {
+    if doc_file < FILES {
+        for k in 0..doc_len { io_buf[k] = doc[k] }
+        if not fs_write(doc_file, doc_len) { return }
+        file_changed(doc_file)
+        doc_changed = false
+        refresh(App.Files)
+        damage_win(App.Edit.index)
+    }
+}
+fn doc_insert(c: u8) {
+    if doc_len >= FSIZE or doc_cur > doc_len { return }
+    for k in reversed doc_cur..doc_len { doc[k + 1] = doc[k] }
+    doc[doc_cur] = c
+    doc_len += 1
+    doc_cur += 1
+    doc_changed = true
+}
+fn doc_remove() {
+    if doc_cur == 0 or doc_cur > doc_len { return }
+    for k in doc_cur..doc_len { doc[k - 1] = doc[k] }
+    doc_len -= 1
+    doc_cur -= 1
+    doc_changed = true
+}
+// Start of the line holding p
+fn line_start(p: 0..=FSIZE) -> 0..=FSIZE {
+    var i = p
+    while i > 0 and doc[i - 1] != '\n' { i -= 1 }
+    return clamp(i)
+}
+fn line_end(p: 0..=FSIZE) -> 0..=FSIZE {
+    var i: 0..=FSIZE = p
+    while i < FSIZE and i < doc_len and doc[i] != '\n' { i += 1 }
+    return i
+}
+fn line_number(p: 0..=FSIZE) -> 0..=FSIZE {
+    var n: 0..=FSIZE = 0
+    for i in 0..p { if doc[i] == '\n' { n = clamp(n + 1) } }
+    return n
+}
+fn move_line(down: bool) {
+    let s = line_start(doc_cur)
+    let col = max(doc_cur - s, 0)
+    if down {
+        let e = line_end(doc_cur)
+        if e >= doc_len { return }
+        let s2: 0..=FSIZE = clamp(e + 1)
+        doc_cur = clamp(min(s2 + col, line_end(s2)))
+    } else {
+        if s == 0 { return }
+        let s2 = line_start(s - 1)
+        doc_cur = clamp(min(s2 + col, s - 1))
+    }
+}
+fn edit_key(k: Key) {
+    if doc_file == FILES { return }
+    match k {
+        Key.Char(c) => doc_insert(c)
+        Key.Enter => doc_insert('\n')
+        Key.Back => doc_remove()
+        Key.Delete => {
+            if doc_cur < doc_len and doc_cur < FSIZE {
+                doc_cur += 1
+                doc_remove()
+            }
+        }
+        Key.Left => doc_cur = clamp(doc_cur - 1)
+        Key.Right => doc_cur = clamp(min(doc_cur + 1, doc_len))
+        Key.Up => move_line(false)
+        Key.Down => move_line(true)
+        Key.Home => doc_cur = line_start(doc_cur)
+        Key.End => doc_cur = line_end(doc_cur)
+        Key.PageDown => { for _ in 0..15 { move_line(true) } }
+        Key.PageUp => { for _ in 0..15 { move_line(false) } }
+        Key.Ctrl(c) => { if c == 's' { save_doc() } }
+        else => { }
+    }
+    let l = line_number(doc_cur)
+    if l < doc_top { doc_top = l }
+    if l >= doc_top + doc_rows { doc_top = clamp(l - doc_rows + 1) }
+    refresh(App.Edit)
+}
+const WORDS: [22]str = ["fn", "let", "var", "return", "if", "else", "while", "for", "in", "none", "true", "false", "match", "const", "struct", "enum", "and", "or", "not", "mut", "prove", "clamp"]
+fn is_word(c: u8) -> bool { return c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c == '_' or c >= '0' and c <= '9' }
+fn is_keyword(s: []u8) -> bool {
+    for w in WORDS { if bytes_equal(w, s) { return true } }
+    return false
+}
+fn edit_draw(x: Px, y: Px, w: Px, h: Px, active: bool) {
+    fill_rect(x + 1, y, w - 2, h - 28, 0xFFFCFAF5)
+    fill_rect(x + 1, y, 44, h - 28, 0xFFF0EBE0)
+    fill_rect(x + 1, y + h - 28, w - 2, 1, LINE)
+    var t: Text = zero
+    if doc_file == FILES {
+        text_center(Font.Ui, x, y + h / 2 - 20, w, "Open a file from Files, or with the open command.", MUTED)
+        return
+    }
+    let code = has_suffix(files[doc_file], ".bn")
+    doc_rows = clamp((h - 44) / 18)
+    var line: 0..=FSIZE = 0
+    var px: i32 = 0
+    var color = INK
+    var word_left: 0..=FSIZE = 0
+    var comment = false
+    var quoted = false
+    var after_word = false
+    var number = false
+    for i in 0..=doc_len {
+        if line >= doc_top + doc_rows { break }
+        let ly = y + 8 + (line - doc_top) * 18
+        let vis = line >= doc_top
+        if vis and px == 0 and (i == 0 or doc[clamp(i - 1, 0..FSIZE)] == '\n') {
+            var num: Text = zero
+            format(mut num, "{line + 1}")
+            label(Font.Small, clamp(x + 36 - text_width(Font.Small, num.buf[0..num.len])), clamp(ly + 2), num, 0xFFB3AB9C)
+        }
+        if i == doc_cur and active and vis { fill_rect(clamp(x + 53 + px), clamp(ly), 2, 17, BRICK) }
+        if i >= doc_len or i >= FSIZE { break }
+        let c = doc[i]
+        if c == '\n' {
+            line = clamp(line + 1)
+            px = 0
+            comment = false
+            quoted = false
+            after_word = false
+            word_left = 0
+            continue
+        }
+        color = INK
+        if code {
+            if c == '/' and not quoted { if i + 1 < FSIZE { if doc[i + 1] == '/' { comment = true } } }
+            let start = is_word(c) and not after_word
+            after_word = is_word(c)
+            if start {
+                var end: 0..=FSIZE = i
+                while end < FSIZE and is_word(doc[end]) { end += 1 }
+                word_left = if end > i and is_keyword(doc[i..end]) { end - i } else { 0 }
+                number = '0' <= c <= '9'
+            }
+            if comment { color = 0xFF8E9A8B } else if quoted or c == '"' { color = 0xFFB0522F } else if word_left > 0 { color = TEAL } else if is_word(c) and number { color = PLUM }
+            if c == '"' and not comment { quoted = not quoted }
+            if word_left > 0 { word_left -= 1 }
+        }
+        if vis and px < w - 70 { glyph(Font.Mono, clamp(x + 52 + px), clamp(ly), glyph_of(c), color) }
+        px = clamp(px + 8)
+    }
+    let n = files[doc_file].name_len
+    latin(Font.Small, x + 14, y + h - 21, files[doc_file].name[0..n], INK)
+    format(mut t, "line {line_number(doc_cur) + 1}    {doc_len} bytes    {if doc_changed { \"modified, Ctrl+S to save\" } else { \"saved\" }}")
+    label(Font.Small, clamp(x + w - 24 - text_width(Font.Small, t.buf[0..t.len])), y + h - 21, t, if doc_changed { BRICK } else { MUTED })
+}

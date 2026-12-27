@@ -1,0 +1,205 @@
+// BorneOS: the BFS file system. 32 files of 16 KiB, directory first, written to the ATA disk.
+// A power cut at any moment leaves each file as it was or as it should become, never a mixture:
+//   1. new content goes to a free slot, next to the old one;   2. it is flushed;
+//   3. the directory sector that points to it is rewritten, and flushed. That single sector is the commit.
+// This relies on the disk writing one 512-byte sector entirely or not at all.
+const FILES = 32
+const FSIZE = 16384
+const FILE_SLOTS = FILES + 1                    // so there is always a free one
+const FS_LBA = 12288
+const DIR_SECTORS = 4
+
+struct FileInfo { used: bool, saved: bool, size: 0..=FSIZE, slot: 0..FILE_SLOTS, sum: u64, name_len: 0..=24, name: [24]u8 }
+enum Disk { Ready, Blank, Unreadable }
+
+var files: [FILES]FileInfo = zero
+var disk_ok: bool = false                  // false: nothing is written any more
+var io_buf: [FSIZE]u8 = zero               // common transfer buffer
+
+fn slot_lba(slot: 0..FILE_SLOTS) -> 0..=0xFFFFFFF { return FS_LBA + 8 + slot * 32 }
+fn free_slot() -> 0..FILE_SLOTS {
+    var taken: [FILE_SLOTS]bool = zero
+    for f in files { if f.used and f.saved { taken[f.slot] = true } }
+    for s in 0..FILE_SLOTS { if not taken[s] { return s } }
+    return 0                               // never reached: fewer files than slots
+}
+fn sectors_of(n: 0..=FSIZE) -> 0..=FSIZE { return (n + 511) / 512 * 512 }
+fn content_sum(n: 0..=FSIZE) -> u64 {
+    var h: u64 = 0xCBF29CE484222325
+    for c in io_buf[0..n] { h = fold_hash(h, c) }
+    return h
+}
+
+// Rewrites the directory sector of file i. After a failure the disk may hold either version: writing stops there.
+fn fs_commit(i: 0..FILES) -> bool {
+    var sector: [512]u8 = zero
+    let s: 0..DIR_SECTORS = i / 8
+    for k in 0..8 {
+        let f = files[s * 8 + k]
+        let o = k * 64
+        sector[o] = 'B'
+        sector[o + 1] = '1'
+        sector[o + 2] = if f.used and f.saved { 1 } else { 0 }
+        sector[o + 3] = f.name_len
+        sector[o + 4] = f.size & 255
+        sector[o + 5] = f.size >> 8
+        sector[o + 6] = f.slot
+        for b in 0..24 { sector[o + 8 + b] = f.name[b] }
+        for b in 0..8 { sector[o + 32 + b] = f.sum >> (b * 8) & 255 }
+    }
+    if disk_write(FS_LBA + s, sector) and disk_flush() { return true }
+    disk_ok = false
+    return false
+}
+
+fn fs_load() -> Disk {
+    var dir: [DIR_SECTORS * 512]u8 = zero
+    if not disk_read(FS_LBA, mut dir) { return Disk.Unreadable }
+    var blank: 0..=FILES = 0
+    for i in 0..FILES {
+        let o = i * 64
+        if dir[o] == 0 and dir[o + 1] == 0 {   // never formatted, or a first start that was interrupted
+            blank = clamp(blank + 1)
+            continue
+        }
+        if dir[o] != 'B' or dir[o + 1] != '1' or dir[o + 6] >= FILE_SLOTS { return Disk.Unreadable }
+        var f: FileInfo = zero
+        f.used = dir[o + 2] == 1
+        f.saved = true
+        f.name_len = clamp(dir[o + 3])
+        f.size = clamp(dir[o + 4] | dir[o + 5] << 8)
+        f.slot = clamp(dir[o + 6])
+        for b in 0..24 { f.name[b] = dir[o + 8 + b] }
+        for b in 0..8 { f.sum = f.sum | wrap(dir[o + 32 + b] << (b * 8), u64) }
+        files[i] = f
+    }
+    return if blank == FILES { Disk.Blank } else { Disk.Ready }
+}
+
+fn fs_find(name: []u8) -> ?0..FILES {
+    for i in 0..FILES {
+        let f = files[i]
+        if f.used and bytes_equal(f.name[0..f.name_len], name) { return i }
+    }
+    return none
+}
+// The file with this name, or a new one, which exists on the disk from its first fs_write.
+fn fs_create(name: []u8) -> ?0..FILES {
+    if let i = fs_find(name) { return i }
+    if name.len == 0 or name.len > 24 { return none }
+    for i in 0..FILES {
+        if not files[i].used {
+            var f: FileInfo = zero
+            f.used = true
+            f.name_len = name.len
+            for k in 0..name.len { f.name[k] = name[k] }
+            files[i] = f
+            return i
+        }
+    }
+    return none
+}
+fn fs_delete(i: 0..FILES) -> bool {        // false: an extension objects, or the disk does not answer
+    if plug_file(i, true, files[i].size) { return false }
+    let before = files[i]
+    files[i].used = false
+    if before.saved and not fs_commit(i) {
+        files[i] = before
+        return false
+    }
+    file_gone(i)
+    plug_scan_due = true
+    return true
+}
+// Puts the first n bytes of io_buf on the disk.
+fn fs_store(i: 0..FILES, n: 0..=FSIZE) -> bool {
+    let slot = free_slot()
+    let size = sectors_of(n)
+    for k in n..size { io_buf[k] = 0 }     // the last sector must not carry bytes of another file
+    if not disk_ok or not disk_write(slot_lba(slot), io_buf[0..size]) or not disk_flush() { return false }
+    files[i].size = n
+    files[i].slot = slot
+    files[i].sum = content_sum(n)
+    files[i].saved = true
+    return fs_commit(i)
+}
+// Makes the first n bytes of io_buf the content of the file. On failure an old file stays intact, a new one disappears.
+fn fs_write(i: 0..FILES, n: 0..=FSIZE) -> bool {
+    let before = files[i]
+    if not plug_file(i, false, n) {
+        if fs_store(i, n) {
+            plug_scan_due = true
+            return true
+        }
+        announce("", before.name[0..before.name_len], " is not saved: the disk does not answer", "")
+    }
+    files[i] = before
+    if not before.saved { files[i].used = false }
+    return false
+}
+// Same as fs_read, for a file the user opens: a failure is shown.
+fn fs_open(i: 0..FILES) -> ?0..=FSIZE {
+    let n = fs_read(i) else {
+        announce("", files[i].name[0..files[i].name_len], " cannot be read", "")
+        return none
+    }
+    return n
+}
+// Reads the file into io_buf; returns its size, none if the disk does not give back what was written.
+fn fs_read(i: 0..FILES) -> ?0..=FSIZE {
+    let n = files[i].size
+    if not disk_read(slot_lba(files[i].slot), mut io_buf[0..sectors_of(n)]) or content_sum(n) != files[i].sum { return none }
+    return n
+}
+// UTF-8 text (literal) -> io_buf in Latin-1; returns the length.
+fn fs_text(s: []u8) -> 0..=FSIZE {
+    var n: 0..=FSIZE = 0
+    var hi: u8 = 0
+    for c in s {
+        if n >= FSIZE { break }
+        if c >= 0xC0 {
+            hi = c
+            continue
+        }
+        io_buf[n] = if c >= 0x80 { wrap((hi & 3) << 6 | c & 63) } else { c }
+        n += 1
+    }
+    return n
+}
+// ---------------------------------------------------------------- files of a fresh disk
+const BRICKS = embed("programs/bricks.bn")
+const MANDELBROT = embed("programs/mandelbrot.bn")
+const LIFE = embed("programs/life.bn")
+const SORT = embed("programs/sort.bn")
+const TOOLS = embed("programs/tools.bn")
+const SEARCH = embed("programs/search.bn")
+const FIREWALL = embed("programs/firewall.bn")
+const TRAFFIC = embed("programs/traffic.bn")
+const VAULT = embed("programs/vault.bn")
+const RHYTHM = embed("programs/rhythm.bn")
+const TILING = embed("programs/tiling.bn")
+const SMOOTHNESS = embed("programs/smoothness.bn")
+const WELCOME = "Welcome to BorneOS!\n\nEverything you see is written in Borne: the kernel,\nthe windows, the fonts, this disk and the editor.\n\nThis file is stored on the virtual disk.\nEdit it, then Ctrl+S: it survives a reboot.\n\nShortcuts\n  Ctrl+S   save\n  Esc      close the active window\n  Tab      next window\n"
+fn fs_add(name: str, content: []u8) {
+    let i = fs_create(name) else return
+    _ = fs_write(i, fs_text(content))
+}
+fn fs_init() {
+    let found = fs_load()
+    disk_ok = found != Disk.Unreadable     // never format a disk that holds something else
+    if found != Disk.Blank { return }
+    fs_add("welcome.txt", WELCOME)
+    fs_add("bricks.bn", BRICKS)
+    fs_add("mandelbrot.bn", MANDELBROT)
+    fs_add("life.bn", LIFE)
+    fs_add("sort.bn", SORT)
+    fs_add("tools.bn", TOOLS)
+    fs_add("search.bn", SEARCH)
+    fs_add("firewall.bn", FIREWALL)
+    fs_add("traffic.bn", TRAFFIC)
+    fs_add("vault.bn", VAULT)
+    fs_add("rhythm.bn", RHYTHM)
+    fs_add("tiling.bn", TILING)
+    fs_add("smoothness.bn", SMOOTHNESS)
+    fs_add("shopping.txt", "- coffee\n- bread\n- cream\n- AA batteries\n")
+}

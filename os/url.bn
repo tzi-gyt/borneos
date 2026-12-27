@@ -1,0 +1,223 @@
+// BorneOS: web addresses. HTTPS only; tracking parameters are removed before anything is sent.
+struct Url { host: [256]u8, host_len: 0..=253, path: [2048]u8, path_len: 0..=2048, frag: u32, local: bool }
+
+fn url_host(mut u: Url, s: []u8) -> bool {
+    u.host_len = 0
+    if s.len == 0 or s.len > 253 { return false }
+    for i in 0..s.len {
+        let c = lower(s[i])
+        // letters, digits, dot, dash: no port, no credentials, no deceptive characters
+        if not ('a' <= c <= 'z' or '0' <= c <= '9' or c == '.' or c == '-') { return false }
+        u.host[i] = c
+    }
+    u.host_len = s.len
+    return find_byte(s, '.') != none
+}
+fn url_push(mut u: Url, c: u8) {
+    if u.path_len < 2048 {
+        u.path[u.path_len] = c
+        u.path_len += 1
+    }
+}
+fn hexit(v: 0..16) -> u8 { return if v < 10 { '0' + v } else { 'A' + v - 10 } }
+fn url_escape(mut u: Url, c: u8) {
+    if c <= 32 or c >= 127 or c == '"' or c == '<' or c == '>' or c == '`' {
+        url_push(mut u, '%')
+        url_push(mut u, hexit(c >> 4))
+        url_push(mut u, hexit(c & 15))
+    } else { url_push(mut u, c) }
+}
+// Parameters whose only role is to follow people from one site to another
+const TRACKERS: [22]str = ["utm_", "fbclid", "gclid", "gclsrc", "dclid", "wbraid", "gbraid", "msclkid", "yclid", "twclid", "ttclid", "igshid", "mc_cid", "mc_eid", "mkt_tok", "_hsenc", "_hsmi", "vero_id", "oly_enc_id", "oly_anon_id", "rb_clickid", "s_cid"]
+var stripped: u32 = 0
+fn is_tracker(name: []u8) -> bool from name {
+    for t in TRACKERS { if starts_with(name, t) { return true } }
+    return false
+}
+fn url_clean(mut u: Url) {
+    var q: nat = 0
+    while q < u.path_len and q < 2048 and u.path[q] != '?' { q += 1 }
+    if q >= u.path_len { return }
+    var out: 0..=2048 = clamp(q)
+    var at: nat = q + 1
+    var first = true
+    while at < u.path_len {
+        var end: nat = at
+        while end < u.path_len and end < 2048 and u.path[end] != '&' { end += 1 }
+        if end > at and at < 2048 and end <= 2048 {
+            if is_tracker(u.path[at..end]) { stripped = clamp(stripped + 1) } else {
+                if out < 2048 {
+                    u.path[out] = if first { '?' } else { '&' }
+                    out += 1
+                }
+                first = false
+                for k in at..end { if out < 2048 {
+                    u.path[out] = u.path[k]
+                    out += 1
+                } }
+            }
+        }
+        at = clamp(end + 1)
+    }
+    u.path_len = out
+}
+fn trim(s: []u8) -> nat {
+    var n = 0
+    while n < s.len and s[n] <= 32 { n += 1 }
+    return n
+}
+fn hash_text(s: []u8) -> u32 {
+    var h: u32 = 2166136261
+    for c in s { h = wrap((h ^ c) * 16777619) }
+    return h
+}
+// Resolves "text" against base; false if the address is not an acceptable web page.
+fn url_resolve(base: Url, text: []u8, mut u: Url) -> bool {
+    var at = trim(text)
+    var end = text.len
+    while end > at and text[end - 1] <= 32 { end -= 1 }
+    u.path_len = 0
+    u.frag = 0
+    u.local = false
+    var cut = end
+    for i in at..end { if text[i] == '#' and cut == end { cut = i } }
+    if cut < end { u.frag = hash_text(text[cut + 1..end]) }
+    var colon = cut
+    for i in at..cut { if colon == cut and (text[i] == ':' or text[i] == '/' or text[i] == '?') { colon = i } }
+    if at < colon and colon < cut and text[colon] == ':' {
+        if same_text(text[at..colon], "borne") {
+            u.local = true
+            u.host_len = 0
+            for i in colon + 1..cut { url_escape(mut u, text[i]) }
+            return true
+        }
+        if not same_text(text[at..colon], "https") and not same_text(text[at..colon], "http") { return false }     // http is raised to https
+        if colon + 3 > cut { return false }
+        at = colon + 3
+        return url_absolute(mut u, text[at..cut])
+    }
+    if base.local {
+        u.local = true
+        u.host_len = 0
+        for i in at..cut { url_escape(mut u, text[i]) }
+        return true
+    }
+    if at + 1 < cut { if text[at] == '/' and text[at + 1] == '/' { return url_absolute(mut u, text[at + 2..cut]) } }
+    u.host = base.host
+    u.host_len = base.host_len
+    if at >= cut {
+        u.path = base.path
+        u.path_len = base.path_len
+        return true
+    }
+    if text[at] != '/' {
+        var keep: nat = 0                              // keeps the folder (or the path for "?...")
+        var stop: nat = 0
+        while stop < base.path_len and stop < 2048 and base.path[stop] != '?' {
+            if base.path[stop] == '/' { keep = stop + 1 }
+            stop += 1
+        }
+        if text[at] == '?' { keep = stop }
+        for i in 0..min(keep, 2048) { url_push(mut u, base.path[i]) }
+        if u.path_len == 0 { url_push(mut u, '/') }
+    }
+    for i in at..cut { url_escape(mut u, text[i]) }
+    url_dots(mut u)
+    url_clean(mut u)
+    return true
+}
+fn same_text(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if lower(a[i]) != lower(b[i]) { return false } }
+    return true
+}
+fn url_absolute(mut u: Url, s: []u8) -> bool {
+    var h = 0
+    while h < s.len and s[h] != '/' and s[h] != '?' { h += 1 }
+    var stop = h
+    for i in 0..h { if s[i] == ':' and stop == h { stop = i } }
+    if stop < h { if not bytes_equal(s[stop..h], ":443") and not bytes_equal(s[stop..h], ":80") { return false } }
+    if not url_host(mut u, s[0..stop]) { return false }
+    if h >= s.len { url_push(mut u, '/') } else if s[h] == '?' { url_push(mut u, '/') }
+    for i in h..s.len { url_escape(mut u, s[i]) }
+    url_dots(mut u)
+    url_clean(mut u)
+    return true
+}
+// Removes "/./" and "/../"
+fn url_dots(mut u: Url) {
+    var out: 0..=2048 = 0
+    var i: nat = 0
+    var query = false
+    while i < u.path_len and i < 2048 {
+        let c = u.path[i]
+        if c == '?' { query = true }
+        if c == '/' and not query and (u.path[i + 1] else 0) == '.' {
+            let a = if i + 2 < u.path_len { u.path[i + 2] } else { 0 }
+            let b = if i + 3 < u.path_len { u.path[i + 3] } else { 0 }
+            if a == '/' or a == 0 or a == '?' {
+                i += 2
+                if a == 0 or a == '?' { if out < 2048 {
+                    u.path[out] = '/'
+                    out += 1
+                } }
+                continue
+            }
+            if a == '.' and (b == '/' or b == 0 or b == '?') {
+                i += 3
+                while out > 0 {
+                    out -= 1
+                    if u.path[out] == '/' { break }
+                }
+                if b == 0 or b == '?' { if out < 2048 {
+                    u.path[out] = '/'
+                    out += 1
+                } }
+                continue
+            }
+        }
+        if out < 2048 {
+            u.path[out] = c
+            out += 1
+        }
+        i += 1
+    }
+    u.path_len = out
+}
+fn same_host(a: Url, b: Url) -> bool { return a.host_len == b.host_len and bytes_equal(a.host[0..a.host_len], b.host[0..b.host_len]) }
+// Base domain: the last two levels, or three for common public suffixes (co.uk, github.io...).
+fn site_start(h: []u8) -> nat {
+    var dots = 0
+    var i = h.len
+    var second = 0
+    while i > 0 {
+        i -= 1
+        if h[i] == '.' {
+            dots = clamp(dots + 1)
+            if dots == 1 { second = i }
+            if dots == 2 {
+                if i + 1 <= second and not public_suffix(h[i + 1..h.len]) { return i + 1 }
+            }
+            if dots == 3 { return i + 1 }
+        }
+    }
+    return 0
+}
+fn public_suffix(s: []u8) -> bool {
+    for x in SUFFIXES { if bytes_equal(s, x) { return true } }
+    return false
+}
+const SUFFIXES: [16]str = ["co.uk", "org.uk", "gov.uk", "ac.uk", "com.au", "co.jp", "com.br", "co.nz", "co.in", "gouv.fr", "github.io", "gitlab.io", "pages.dev", "netlify.app", "vercel.app", "blogspot.com"]
+fn same_site(a: Url, b: Url) -> bool {
+    let x = site_start(a.host[0..a.host_len])
+    let y = site_start(b.host[0..b.host_len])
+    if x > a.host_len or y > b.host_len { return false }
+    return bytes_equal(a.host[x..a.host_len], b.host[y..b.host_len])
+}
+fn contains(s: []u8, w: []u8) -> bool {
+    if w.len == 0 or s.len < w.len { return false }
+    for i in 0..s.len - w.len + 1 {
+        if i + w.len <= s.len { if same_text(s[i..i + w.len], w) { return true } }
+    }
+    return false
+}

@@ -1,0 +1,447 @@
+// BorneOS: terminal and command interpreter
+const TROWS = 200
+const TCOLS = 110
+const TPAL: [6]u32 = [0xFFE8E4DA, AMBER, 0xFF7CC5B5, 0xFFE8836B, 0xFF8FA3A8, 0xFF9CC3E0]
+
+var cells: [TROWS][TCOLS]u8 = zero
+var tints: [TROWS][TCOLS]0..6 = zero
+var t_row: 0..TROWS = 0
+var t_col: 0..=TCOLS = 0
+var t_tint: 0..6 = 0
+var t_input: [100]u8 = zero
+var t_len: 0..=100 = 0
+var t_hist: [8][100]u8 = zero
+var t_hlen: [8]0..=100 = zero
+var t_hcount: 0..=8 = 0
+var t_hpos: 0..=8 = 0
+
+fn term_newline() {
+    t_col = 0
+    if t_row + 1 < TROWS {
+        t_row += 1
+    } else {
+        for r in 1..TROWS {
+            cells[r - 1] = copy(cells[r])
+            tints[r - 1] = copy(tints[r])
+        }
+    }
+    cells[t_row] = zero
+}
+fn term_char(c: u8) {
+    if c == '\n' {
+        term_newline()
+        return
+    }
+    if t_col >= TCOLS { term_newline() }
+    if t_col < TCOLS {
+        cells[t_row][t_col] = c
+        tints[t_row][t_col] = t_tint
+        t_col += 1
+    }
+}
+fn term_latin(s: []u8) { for c in s { term_char(c) } }
+fn term_str(s: []u8) {
+    var hi: u8 = 0
+    for c in s {
+        if c >= 0xC0 { hi = c } else if c >= 0x80 { term_char(wrap((hi & 3) << 6 | c & 63)) } else { term_char(c) }
+    }
+}
+fn say(t: Text) {
+    term_str(t.buf[0..t.len])
+    term_char('\n')
+}
+fn say_str(s: []u8) {
+    term_str(s)
+    term_char('\n')
+}
+fn tint(s: str, c: 0..6) {
+    t_tint = c
+    term_str(s)
+    t_tint = 0
+}
+fn prompt() {
+    tint("borne", 1)
+    tint(" ~ ", 4)
+    tint("> ", 2)
+}
+fn term_init() {
+    tint("BorneOS 0.1.0", 1)
+    say_str("  -  type `help` for the list of commands.")
+    term_char('\n')
+    prompt()
+}
+
+// ---------------------------------------------------------------- arithmetic: + - * / ( ) with precedence
+struct Parse { pos: nat, ok: bool }
+
+fn skip(s: []u8, mut p: Parse) {
+    while p.pos < s.len and s[p.pos] == ' ' { p.pos += 1 }
+}
+fn peek(s: []u8, mut p: Parse) -> u8 {
+    skip(s, mut p)
+    return s[p.pos] else 0
+}
+fn bump(mut p: Parse) { p.pos = clamp(p.pos + 1) }
+
+// The depth of parentheses is bounded by "decreases": the stack cannot overflow.
+fn sum(s: []u8, mut p: Parse, depth: 0..=16) -> f64 decreases depth {
+    var total = 0.0
+    var sign = 1.0
+    while true {
+        var product = 1.0
+        var divide = false
+        while true {
+            var neg = false
+            while peek(s, mut p) == '-' {
+                neg = not neg
+                bump(mut p)
+            }
+            var v = 0.0
+            if peek(s, mut p) == '(' {
+                bump(mut p)
+                if depth == 0 {
+                    p.ok = false
+                    return 0.0
+                }
+                v = sum(s, mut p, depth - 1)
+                if peek(s, mut p) == ')' { bump(mut p) } else { p.ok = false }
+            } else {
+                v = number(s, mut p)
+            }
+            if neg { v = -v }
+            if divide {
+                if v == 0.0 { p.ok = false }
+                product = product / v
+            } else {
+                product = product * v
+            }
+            let op = peek(s, mut p)
+            if op != '*' and op != '/' { break }
+            divide = op == '/'
+            bump(mut p)
+            if not p.ok { return 0.0 }
+        }
+        total = total + sign * product
+        let op = peek(s, mut p)
+        if op != '+' and op != '-' { return total }
+        sign = if op == '+' { 1.0 } else { -1.0 }
+        bump(mut p)
+        if not p.ok { return 0.0 }
+    }
+}
+fn number(s: []u8, mut p: Parse) -> f64 {
+    var v = 0.0
+    var scale = 0.0
+    var digits = false
+    while p.pos < s.len {
+        let c = s[p.pos]
+        if c == '.' or c == ',' {
+            if scale > 0.0 { break }
+            scale = 1.0
+        } else if '0' <= c <= '9' {
+            v = v * 10.0 + f64(c - '0')
+            scale = scale * 10.0
+            digits = true
+        } else { break }
+        p.pos += 1
+    }
+    if not digits { p.ok = false }
+    return if scale > 0.0 { v / scale } else { v }
+}
+fn evaluate(s: []u8) -> ?f64 {
+    var p = Parse(pos: 0, ok: true)
+    let v = sum(s, mut p, 16)
+    if not p.ok or peek(s, mut p) != 0 { return none }
+    return v
+}
+// Number without useless zeros
+fn neat(mut t: Text, v: f64) {
+    text_f64(mut t, v)
+    while t.len > 1 {
+        let last = t.buf[t.len - 1]
+        if last == '0' { t.len -= 1 } else {
+            if last == '.' { t.len -= 1 }
+            return
+        }
+    }
+}
+
+// ---------------------------------------------------------------- commands
+const HELP: [18][2]str = [
+    ["help", "this list"], ["ls", "disk files"], ["cat F", "show a file"], ["write F text", "create or replace a file"],
+    ["rm F", "delete a file"], ["open F", "open in the editor"], ["calc 2*(3+4)", "compute"], ["ps", "apps and CPU time"],
+    ["mem", "memory"], ["date", "date and time"], ["primes", "sieve: primes under 2,000,000"], ["bench", "times each part of the system"], ["extensions", "active extensions and their cost"], ["trace d.micros", "asks the system a question, live"], ["keyboard fr|us", "keyboard layout"],
+    ["borne", "about this machine"], ["crash", "writes into the kernel (must be blocked)"], ["restart, shutdown", ""]]
+
+var primes_t: [2000000]bool = zero
+
+fn count_primes(mut composite: []bool) -> nat {
+    var count: nat = 0
+    for i in 2..composite.len {
+        if not composite[i] {
+            count = clamp(count + 1)
+            var j: nat = clamp(i * i)
+            while j < composite.len {
+                composite[j] = true
+                j += i
+            }
+        }
+    }
+    return count
+}
+fn two(mut t: Text, v: 0..100) {
+    if v < 10 { text_push(mut t, '0') }
+    text_nat(mut t, v)
+}
+fn date_text(mut t: Text, d: Date) {
+    format(mut t, "{d.year}-")
+    two(mut t, d.month)
+    text_push(mut t, '-')
+    two(mut t, d.day)
+}
+fn clock_text(mut t: Text, d: Date) {
+    two(mut t, d.hour)
+    text_push(mut t, ':')
+    two(mut t, d.min)
+}
+fn missing(name: []u8) {
+    tint("not found: ", 3)
+    term_latin(name)
+    term_char('\n')
+}
+
+fn run_command(line: []u8) {
+    var word = line.len
+    if let i = find_byte(line, ' ') { word = min(i, line.len) }
+    let start = min(word + 1, line.len)
+    var t: Text = zero
+    match line[0..word] {
+        "" => { }
+        "help" => {
+            for h in HELP {
+                tint("  ", 0)
+                tint(h[0], 2)
+                for _ in text_len(h[0])..24 { term_char(' ') }
+                say_str(h[1])
+            }
+        }
+        "ls" => {
+            var n: u32 = 0
+            for f in files {
+                if f.used {
+                    n = clamp(n + 1)
+                    term_str("  ")
+                    t_tint = 5
+                    term_latin(f.name[0..f.name_len])
+                    t_tint = 4
+                    for _ in f.name_len..26 { term_char(' ') }
+                    t = zero
+                    format(mut t, "{f.size} bytes")
+                    say(t)
+                    t_tint = 0
+                }
+            }
+            t = zero
+            format(mut t, "  {n} file(s), disk {if disk_ok { \"online\" } else { \"absent\" }}")
+            say(t)
+        }
+        "cat" => {
+            if let i = fs_find(line[start..line.len]) {
+                let n = fs_open(i) else 0
+                term_latin(io_buf[0..n])
+                if t_col > 0 { term_char('\n') }
+            } else { missing(line[start..line.len]) }
+        }
+        "write" => write_file(line[start..line.len])
+        "rm" => {
+            if let i = fs_find(line[start..line.len]) {
+                if fs_delete(i) { refresh(App.Files) } else { tint("  not deleted\n", 3) }
+            } else { missing(line[start..line.len]) }
+        }
+        "open" => {
+            if let i = fs_find(line[start..line.len]) { edit_file(i) } else { missing(line[start..line.len]) }
+        }
+        "calc" => {
+            if let v = evaluate(line[start..line.len]) {
+                text_str(mut t, "  = ")
+                neat(mut t, v)
+                t_tint = 1
+                say(t)
+                t_tint = 0
+            } else { tint("invalid expression\n", 3) }
+        }
+        "ps" => {
+            for a in ALL {
+                if wins[a.index].open {
+                    t = zero
+                    format(mut t, "  {TITLES[a.index]}")
+                    term_str(t.buf[0..t.len])
+                    for _ in text_len(t.buf[0..t.len])..20 { term_char(' ') }
+                    t = zero
+                    format(mut t, "{app_cycles[a.index] / 1000000} Mcycles")
+                    say(t)
+                }
+            }
+        }
+        "mem" => {
+            format(mut t, "  machine {mem_total / 1048576} MiB, kernel {kernel_end / 1048576} MiB, heap 0 (everything is bounded at compile time)")
+            say(t)
+        }
+        "date" => {
+            let d = read_date()
+            text_str(mut t, "  ")
+            date_text(mut t, d)
+            text_str(mut t, "  ")
+            clock_text(mut t, d)
+            say(t)
+        }
+        "bench" => perf_all()
+        "extensions" => plug_report()
+        "trace" => { if bytes_equal(line[start..line.len], "stop") { trace_stop() } else { trace(line[start..line.len]) } }
+        "primes" => {
+            let t0 = ticks
+            fill(mut primes_t, false)
+            let n = count_primes(mut primes_t)
+            format(mut t, "  {n} primes in {clamp((ticks - t0) * 10, u32)} ms")
+            say(t)
+        }
+        "keyboard" => {
+            layout_us = bytes_equal(line[start..line.len], "us")
+            say_str(if layout_us { "  QWERTY keyboard" } else { "  AZERTY keyboard" })
+        }
+        "borne" => {
+            tint("  |o-o|  ", 1)
+            say_str("BorneOS 0.1.0, kernel written in Borne")
+            format(mut t, "         {PROOFS} proofs established at compile time")
+            say(t)
+            t = zero
+            format(mut t, "         {TRUSTED_LINES} trusted lines out of {TOTAL_LINES}")
+            say(t)
+            t = zero
+            format(mut t, "         up for {ticks / 100} s, boot no. {boots}")
+            say(t)
+        }
+        "clear" => {
+            cells = zero
+            t_row = 0
+            t_col = 0
+        }
+        "crash" => forbidden_write()
+        "restart" => {
+            put_away()
+            reboot()
+        }
+        "shutdown" => {
+            put_away()
+            power_off()
+        }
+        else => {
+            tint("unknown command: ", 3)
+            term_latin(line[0..word])
+            say_str("  (try `help`)")
+        }
+    }
+}
+fn text_len(s: []u8) -> 0..=100 {
+    var n: 0..=100 = 0
+    for c in s { if c & 0xC0 != 0x80 { n = clamp(n + 1) } }
+    return n
+}
+fn put_away() {                            // before the power goes: whatever was typed is on the disk
+    ide_stop()
+    if doc_changed { save_doc() }
+    for t in 0..SHEETS { if folios[t].open and folios[t].changed { save_sheet(t) } }
+    keep_everything()
+}
+fn write_file(rest: []u8) {
+    var word = rest.len
+    if let i = find_byte(rest, ' ') { word = min(i, rest.len) }
+    let start = min(word + 1, rest.len)
+    let f = fs_create(rest[0..word]) else {
+        tint("invalid name or disk full\n", 3)
+        return
+    }
+    let n = min(rest.len - start, FSIZE - 1)
+    for i in 0..n { io_buf[i] = rest[start + i] else ' ' }
+    io_buf[n] = '\n'
+    if not fs_write(f, n + 1) {
+        tint("  not saved\n", 3)
+        return
+    }
+    file_changed(f)
+    refresh(App.Files)
+    tint("  saved to disk\n", 2)
+}
+
+fn term_key(k: Key) {
+    match k {
+        Key.Char(c) => {
+            if t_len < 90 {
+                t_input[t_len] = c
+                t_len += 1
+                term_char(c)
+            }
+        }
+        Key.Back => {
+            if t_len > 0 and t_col > 0 {
+                t_len -= 1
+                t_col -= 1
+                cells[t_row][t_col] = 0
+            }
+        }
+        Key.Enter => {
+            term_char('\n')
+            let line = t_input
+            let n = t_len
+            t_len = 0
+            if n > 0 {
+                for i in reversed 1..8 {
+                    t_hist[i] = copy(t_hist[i - 1])
+                    t_hlen[i] = t_hlen[i - 1]
+                }
+                t_hist[0] = line
+                t_hlen[0] = n
+                t_hcount = clamp(t_hcount + 1)
+            }
+            t_hpos = 0
+            run_command(line[0..n])
+            prompt()
+        }
+        Key.Up => term_history(true)
+        Key.Down => term_history(false)
+        else => { }
+    }
+    refresh(App.Term)
+}
+fn term_history(older: bool) {
+    let p = if older { min(t_hpos + 1, t_hcount) } else { max(t_hpos - 1, 0) }
+    t_hpos = p
+    while t_len > 0 and t_col > 0 {
+        t_len -= 1
+        t_col -= 1
+        cells[t_row][t_col] = 0
+    }
+    t_len = 0
+    if p > 0 {
+        let h = t_hist[p - 1]
+        for i in 0..t_hlen[p - 1] {
+            t_input[i] = h[i]
+            term_char(h[i])
+        }
+        t_len = t_hlen[p - 1]
+    }
+}
+
+fn term_draw(x: Px, y: Px, w: Px, h: Px, active: bool) {
+    round_rect(x, y - 14, w, h + 14, 10, NIGHT, 255, false)
+    let rows = clamp((h - 16) / 18, 1..=TROWS)
+    let first = max(t_row + 1 - rows, 0)
+    for r in first..t_row + 1 {
+        let py = y + 10 + (r - first) * 18
+        for c in 0..TCOLS {
+            let ch = cells[r][c]
+            if ch > 32 { glyph(Font.Mono, clamp(x + 12 + c * 8), clamp(py), glyph_of(ch), TPAL[tints[r][c]]) }
+        }
+    }
+    if active { fill_rect(clamp(x + 14 + t_col * 8), clamp(y + 10 + (t_row - first) * 18), 8, 16, AMBER) }
+}

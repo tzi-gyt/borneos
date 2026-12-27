@@ -1,0 +1,285 @@
+// BorneOS: local search engine (BM25). `denies all`: a search cannot send anything, and that is proven.
+const DOCS = 512
+const CORPUS = 4194304
+const POSTS = 400000
+enum Source { Manual, File, Web, Dead }
+struct Doc { source: Source, title: [160]u8, title_len: 0..=160, url: [320]u8, url_len: 0..=320, at: 0..=CORPUS, len: 0..=CORPUS, words: u32 }
+struct Post { term: u32, doc: 0..DOCS, weight: u16, next: 0..=POSTS }
+struct Hit { doc: 0..DOCS, score: f64 }
+var docs: [DOCS]Doc = zero
+var doc_n: 0..=DOCS = 0
+var corpus: [CORPUS]u8 = zero
+var corpus_n: 0..=CORPUS = 0
+var posts: [POSTS + 1]Post = zero
+var post_n: 0..=POSTS = 0
+var heads: [16384]0..=POSTS = zero
+var manual_n: 0..=DOCS = 0                 // permanent documents; beyond them: erased with the session
+var manual_corpus: 0..=CORPUS = 0
+var found: [40]Hit = zero
+var found_n: 0..=40 = 0
+
+// Base letter of an accented Latin character (UTF-8, second byte after 0xC3)
+fn base_letter(c: u8) -> u8 {
+    let k = c | 0x20
+    return match k {
+        0xA0..0xA6 => 'a'
+        0xA7 => 'c'
+        0xA8..0xAC => 'e'
+        0xAC..0xB0 => 'i'
+        0xB1 => 'n'
+        0xB2..0xB7 => 'o'
+        0xB9..0xBD => 'u'
+        0xBD, 0xBF => 'y'
+        else => 0
+    }
+}
+struct Token { hash: u32, end: nat, size: 0..=40 }
+// Reads a word starting at `at`: lower case, no accents, simple plurals removed.
+fn token(s: []u8, start: nat) -> Token {
+    var i = start
+    var w: [40]u8 = zero
+    var n: 0..=40 = 0
+    while i < s.len {
+        var c = lower(s[i])
+        var step = 1
+        if s[i] == 0xC3 and i + 1 < s.len {
+            c = base_letter(s[i + 1])
+            step = 2
+        }
+        if not ('a' <= c <= 'z' or '0' <= c <= '9') {
+            if n > 0 { break }
+            i += 1
+            continue
+        }
+        if n < 40 {
+            w[n] = c
+            n += 1
+        }
+        i += step
+    }
+    if n > 3 { if w[n - 1] == 's' or w[n - 1] == 'x' { n -= 1 } }
+    if n > 4 { if w[n - 1] == 'e' { n -= 1 } }
+    return Token(hash: hash_text(w[0..n]), end: i, size: n)
+}
+fn add_post(h: u32, d: 0..DOCS, weight: u16) {
+    let b = h & 16383
+    var p = heads[b]
+    while p != 0 {
+        if posts[p].doc != d { break }
+        if posts[p].term == h {
+            posts[p].weight = clamp(posts[p].weight + weight)
+            return
+        }
+        p = posts[p].next
+    }
+    if post_n < POSTS {
+        post_n += 1
+        posts[post_n] = Post(term: h, doc: d, weight: weight, next: heads[b])
+        heads[b] = post_n
+    }
+}
+// Adds a document. html: ignore what is between < and >.
+fn index_add(src: Source, url: []u8, title: []u8, body: []u8, html: bool) denies all {
+    for k in manual_n..doc_n { if k < DOCS { if docs[k].url_len == url.len and bytes_equal(docs[k].url[0..docs[k].url_len], url) { docs[k].source = Source.Dead } } }
+    if doc_n >= DOCS { return }
+    let d = doc_n
+    doc_n += 1
+    docs[d].source = src
+    docs[d].title_len = clamp(title.len)
+    docs[d].url_len = clamp(url.len)
+    for i in 0..min(title.len, 160) { docs[d].title[i] = title[i] }
+    for i in 0..min(url.len, 320) { docs[d].url[i] = url[i] }
+    let at = corpus_n
+    var tag = false
+    for c in body {
+        if html and c == '<' { tag = true }
+        if not tag and corpus_n < CORPUS {
+            corpus[corpus_n] = if c < 32 { 32 } else { c }
+            corpus_n += 1
+        }
+        if html and c == '>' {
+            tag = false
+            if corpus_n < CORPUS {
+                corpus[corpus_n] = ' '
+                corpus_n += 1
+            }
+        }
+    }
+    docs[d].at = at
+    docs[d].len = clamp(corpus_n - at)
+    var words: u32 = 0
+    var i = 0
+    while i < title.len {
+        let t = token(title, i)
+        if t.size > 0 { add_post(t.hash, d, 6) }
+        i = max(t.end, i + 1)
+    }
+    var j: nat = at
+    let stop = corpus_n
+    while j < stop {
+        let t = token(corpus[0..stop], j)
+        if t.size > 0 {
+            add_post(t.hash, d, 1)
+            words = clamp(words + 1)
+        }
+        j = max(t.end, j + 1)
+    }
+    docs[d].words = words
+}
+// Last resort when no exact word matches: beginnings of words.
+fn search_prefix(q: []u8) {
+    let want = token(q, 0)
+    let size = want.size
+    if size < 3 { return }
+    let h = start_hash(q, 0, size)
+    for d in 0..doc_n {
+        if docs[d].source == Source.Dead or found_n >= 40 { continue }
+        let e = min(docs[d].at + docs[d].len, CORPUS)
+        var j: nat = docs[d].at
+        var n: u32 = 0
+        while j < e {
+            if start_hash(corpus[0..e], j, size) == h { n = clamp(n + 1) }
+            j = max(token(corpus[0..e], j).end, j + 1)
+        }
+        if n > 0 {
+            var k: 0..=40 = found_n
+            found_n = clamp(found_n + 1)
+            while k > 0 {
+                if found[k - 1].score >= f64(n) { break }
+                if k < 40 { found[k] = copy(found[k - 1]) }
+                k -= 1
+            }
+            if k < 40 { found[k] = Hit(doc: d, score: f64(n)) }
+        }
+    }
+}
+fn start_hash(s: []u8, start: nat, size: 0..=40) -> u32 {   // digest of the first `size` letters of the word
+    var h: u32 = 2166136261
+    var n: 0..=40 = 0
+    var i = start
+    while i < s.len and n < size {
+        var c = lower(s[i])
+        var step = 1
+        if s[i] == 0xC3 and i + 1 < s.len {
+            c = base_letter(s[i + 1])
+            step = 2
+        }
+        if 'a' <= c <= 'z' or '0' <= c <= '9' {
+            h = wrap((h ^ c) * 16777619)
+            n += 1
+        } else if n > 0 { return 0 }
+        i += step
+    }
+    return if n == size { h } else { 0 }
+}
+fn log2(x: f64) -> f64 {
+    let b = float_bits(x)
+    let e = f64((b >> 52 & 2047) - 1023)
+    let m = float_from_bits(b & 0xFFFFFFFFFFFFF | 0x3FF0000000000000)
+    return e - 1.7417939 + (2.8212026 + (-1.4699568 + (0.44717955 - 0.056570851 * m) * m) * m) * m
+}
+fn search(q: []u8) denies all {
+    found_n = 0
+    if doc_n == 0 { return }
+    var score: [DOCS]f64 = zero
+    var hits_: [DOCS]u8 = zero
+    var total: f64 = 0.0
+    var alive = 0
+    for d in docs { if d.source != Source.Dead {
+        total = total + f64(d.words)
+        alive = clamp(alive + 1)
+    } }
+    let mean = total / f64(max(alive, 1)) + 1.0
+    var terms: 0..=16 = 0
+    var i = 0
+    while i < q.len and terms < 16 {
+        let t = token(q, i)
+        i = max(t.end, i + 1)
+        if t.size == 0 { continue }
+        terms += 1
+        var df = 0
+        var p = heads[t.hash & 16383]
+        while p != 0 {
+            if posts[p].term == t.hash and docs[posts[p].doc].source != Source.Dead { df = clamp(df + 1) }
+            p = posts[p].next
+        }
+        if df == 0 { continue }
+        let idf = log2(1.0 + (f64(alive) - f64(df) + 0.5) / (f64(df) + 0.5))
+        p = heads[t.hash & 16383]
+        while p != 0 {
+            let d = posts[p].doc
+            if posts[p].term == t.hash and docs[d].source != Source.Dead {
+                let tf = f64(posts[p].weight)
+                score[d] = score[d] + idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * f64(docs[d].words) / mean))
+                hits_[d] = clamp(hits_[d] + 1)
+            }
+            p = posts[p].next
+        }
+    }
+    if terms == 0 { return }                           // nothing to search for
+    for d in 0..DOCS {
+        if hits_[d] == 0 { continue }
+        let s = score[d] * f64(hits_[d]) / f64(terms)      // documents holding every word first
+        var k: 0..=40 = found_n
+        if found_n < 40 { found_n += 1 } else if s <= found[39].score { continue } else { k = 39 }
+        while k > 0 {
+            if found[k - 1].score >= s { break }
+            if k < 40 { found[k] = copy(found[k - 1]) }
+            k -= 1
+        }
+        if k < 40 { found[k] = Hit(doc: d, score: s) }
+    }
+    if found_n == 0 { search_prefix(q) }
+}
+// Position of the most telling passage for the query
+fn best_place(d: 0..DOCS, q: []u8) -> 0..=CORPUS {
+    let s = docs[d].at
+    let e = min(s + docs[d].len, CORPUS)
+    var want: [8]u32 = zero
+    var n: 0..=8 = 0
+    var i = 0
+    while i < q.len and n < 8 {
+        let t = token(q, i)
+        i = max(t.end, i + 1)
+        if t.size > 0 {
+            want[n] = t.hash
+            n += 1
+        }
+    }
+    var best: 0..=CORPUS = s
+    var top_: 0..=8 = 0
+    var last: [8]nat = zero
+    var j: nat = s
+    while j < e {
+        let t = token(corpus[0..e], j)
+        for k in 0..n { if want[k] == t.hash and t.size > 0 {
+            last[k] = j + 1
+            var c: 0..=8 = 0
+            var from: nat = j
+            for z in 0..n { if last[z] > 0 and last[z] + 160 > j {
+                c = clamp(c + 1)
+                from = min(from, last[z])
+            } }
+            if c > top_ {
+                top_ = c
+                best = clamp(from)
+            }
+        } }
+        j = max(t.end, j + 1)
+    }
+    return best
+}
+fn index_forget() {                                    // forgets everything but the documentation
+    for k in manual_n..DOCS { docs[k] = zero }
+    for k in manual_corpus..corpus_n { corpus[k] = 0 }
+    doc_n = manual_n
+    corpus_n = manual_corpus
+    for b in 0..16384 {
+        var p = heads[b]
+        while p != 0 {
+            if posts[p].doc < manual_n { break }
+            p = posts[p].next
+        }
+        heads[b] = p
+    }
+}

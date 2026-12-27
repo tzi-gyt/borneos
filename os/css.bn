@@ -1,0 +1,693 @@
+// BorneOS: style sheets, a useful subset of CSS. No resource is ever loaded from CSS.
+const RULES = 12000
+const PARTS = 30000
+const DECLS = 60000
+const VARS = 1024
+
+struct Part { tag: 0..=99, id: u32, cls: [3]u32, child: bool, any: bool }     // tag 99: any
+struct Rule { part: 0..=PARTS, count: 0..=8, spec: u32, decl: 0..=DECLS, decls: 0..=200, next: 0..=RULES }
+enum Unit { Px, Percent, Em, Auto, Color, Word }
+enum Prop { Color, Background, FontSize, Bold, Italic, Mono, Underline, Align, Display, MTop, MRight, MBottom, MLeft, PTop, PRight, PBottom, PLeft, BTop, BRight, BBottom, BLeft, BColor, Width, MaxWidth, Height, Pre, List, Gap, Hide, Justify, Items, Wrap, Direction, Grow, Radius, Columns, Upper }
+struct Decl { prop: Prop, unit: Unit, val: i32, strong: bool }
+
+var rules: [RULES + 1]Rule = zero          // 0 unused
+var rule_n: 0..=RULES = 0
+var parts: [PARTS]Part = zero
+var part_n: 0..=PARTS = 0
+var decls: [DECLS]Decl = zero
+var decl_n: 0..=DECLS = 0
+var buckets: [1024]0..=RULES = zero        // by identifier, class or rightmost tag
+var any_rules: 0..=RULES = 0
+struct CssVar { name: u32, at: 0..=CSS_MAX, len: 0..=400 }
+var css_vars: [VARS]CssVar = zero
+var css_var_n: 0..=VARS = 0
+
+fn css_clear() denies all {
+    rule_n = 0
+    part_n = 0
+    decl_n = 0
+    any_rules = 0
+    css_var_n = 0
+    for i in 0..1024 { buckets[i] = 0 }
+}
+fn css_name(c: u8) -> bool { return is_alnum(c) or c == '-' or c == '_' or c >= 128 }
+
+// Moves past spaces and comments
+fn css_skip(s: []u8, start: nat) -> nat {
+    var i = start
+    while i < s.len {
+        if is_space(s[i]) { i += 1 } else if s[i] == '/' and (s[i + 1] else 0) == '*' {
+            i += 2
+            while i < s.len and not ((s[i]) == '*' and (s[i + 1] else 0) == '/') { i += 1 }
+            i = clamp(i + 2)
+        } else { return i }
+    }
+    return i
+}
+// End of a { ... } block whose opening brace is at `at`
+fn css_block_end(s: []u8, at: nat) -> nat {
+    var d = 0
+    var i = at
+    while i < s.len {
+        if s[i] == '{' { d = clamp(d + 1) }
+        if s[i] == '}' {
+            d = clamp(d - 1)
+            if d == 0 { return i }
+        }
+        i += 1
+    }
+    return s.len
+}
+fn media_ok(s: []u8, width: i32) -> bool {
+    if s.len > 400 { return false }
+    if contains(s, "print") and not contains(s, "screen") { return false }
+    if contains(s, "dark") or contains(s, "reduced") or contains(s, "contrast") or contains(s, "not ") { return false }
+    var i = 0
+    while i < s.len {
+        let wide = matches(s, i, "min-width:")
+        let narrow = matches(s, i, "max-width:")
+        if wide or narrow {
+            var k = i + 10
+            while k < s.len and is_space(s[k]) { k += 1 }
+            var v: u32 = 0
+            var tenth = 0
+            while k < s.len and ('0' <= (s[k]) <= '9') {
+                v = clamp(v * 10 + (s[k]) - '0', 0..100000)
+                k += 1
+            }
+            if (s[k] else 0) == '.' {
+                tenth = clamp((s[k + 1] else '0') - '0')
+                while k < s.len and (s[k] == '.' or '0' <= s[k] <= '9') { k += 1 }
+            }
+            let px = if (s[k] else 0) == 'e' or (s[k] else 0) == 'r' { v * 16 + clamp(tenth, 0..=9) * 16 / 10 } else { v }
+            if wide and width < px or narrow and width > px { return false }
+        }
+        i += 1
+    }
+    return true
+}
+fn matches(s: []u8, at: nat, w: str) -> bool {
+    let e = at + w.len
+    if e > s.len { return false }
+    return same_text(s[at..e], w)
+}
+
+// ================================================================ values
+const COLOR_NAMES: [40]str = ["black", "white", "red", "green", "blue", "yellow", "orange", "purple", "gray", "grey", "silver", "maroon", "navy", "teal", "olive", "lime", "aqua", "cyan", "fuchsia", "magenta", "pink", "brown", "gold", "darkgray", "darkgrey", "lightgray", "lightgrey", "whitesmoke", "darkred", "darkgreen", "darkblue", "crimson", "tomato", "coral", "beige", "ivory", "indigo", "violet", "dimgray", "steelblue"]
+const COLOR_VALUES: [40]u32 = [0, 0xFFFFFF, 0xFF0000, 0x008000, 0x0000FF, 0xFFFF00, 0xFFA500, 0x800080, 0x808080, 0x808080, 0xC0C0C0, 0x800000, 0x000080, 0x008080, 0x808000, 0x00FF00, 0x00FFFF, 0x00FFFF, 0xFF00FF, 0xFF00FF, 0xFFC0CB, 0xA52A2A, 0xFFD700, 0xA9A9A9, 0xA9A9A9, 0xD3D3D3, 0xD3D3D3, 0xF5F5F5, 0x8B0000, 0x006400, 0x00008B, 0xDC143C, 0xFF6347, 0xFF7F50, 0xF5F5DC, 0xFFFFF0, 0x4B0082, 0xEE82EE, 0x696969, 0x4682B4]
+const NO_COLOR = 0x1000000                 // unreadable
+const CLEAR_COLOR = 0x2000000              // transparent
+
+fn hexv(c: u8) -> 0..=16 {
+    let l = lower(c)
+    return if '0' <= l <= '9' { l - '0' } else if 'a' <= l <= 'f' { l - 87 } else { 16 }
+}
+fn css_color(s: []u8) -> u32 {
+    if s.len == 0 { return NO_COLOR }
+    if s[0] == '#' {
+        var v: [8]0..=16 = zero
+        for i in 0..min(s.len - 1, 8) { v[i] = hexv(s[i + 1]) }
+        for i in 0..min(s.len - 1, 8) { if v[i] == 16 { return NO_COLOR } }
+        if s.len == 4 or s.len == 5 { return v[0] * 17 << 16 | v[1] * 17 << 8 | v[2] * 17 }
+        if s.len == 9 and v[6] * 16 + v[7] < 40 { return CLEAR_COLOR }
+        if s.len == 7 or s.len == 9 { return v[0] << 20 | v[1] << 16 | v[2] << 12 | v[3] << 8 | v[4] << 4 | v[5] }
+        return NO_COLOR
+    }
+    if starts_with(s, "rgb") or starts_with(s, "hsl") {
+        var n: [4]0..=100000 = zero
+        var k: 0..=4 = 0
+        var i: nat = 4
+        while i < s.len and k < 4 {
+            if '0' <= s[i] <= '9' or s[i] == '.' {
+                var x: 0..=100000 = 0                  // in thousandths
+                var scale = 1000
+                while i < s.len and ('0' <= s[i] <= '9' or s[i] == '.') {
+                    if s[i] == '.' { scale = 100 } else if scale == 1000 { x = clamp(x * 10 + (s[i] - '0') * 1000) } else if scale > 0 {
+                        x = clamp(x + (s[i] - '0') * scale)
+                        scale = scale / 10
+                    }
+                    i += 1
+                }
+                if x > 0 or true { n[k] = if k < 3 { clamp(x) } else if (s[i] else 0) == '%' { x / 100 } else { x } }
+                k += 1
+            } else { i += 1 }
+        }
+        if k < 3 { return NO_COLOR }
+        if k == 4 and n[3] < 150 { return CLEAR_COLOR }
+        if s[0] == 'h' { return hsl(clamp(n[0] / 1000), clamp(n[1] / 1000), clamp(n[2] / 1000)) }
+        return min(n[0] / 1000, 255) << 16 | min(n[1] / 1000, 255) << 8 | min(n[2] / 1000, 255)
+    }
+    if same_text(s, "transparent") { return CLEAR_COLOR }
+    for i in 0..40 { if same_text(s, COLOR_NAMES[i]) { return COLOR_VALUES[i] } }
+    return NO_COLOR
+}
+fn hsl(h: 0..=360, s: 0..=100, l: 0..=100) -> u32 {
+    let c = (100 - abs(2 * l - 100)) * s           // out of 10000
+    let x = c * (60 - abs(h % 120 - 60)) / 60
+    let m = l * 100 - c / 2
+    var r = 0
+    var g = 0
+    var b = 0
+    match h / 60 {
+        0, 6 => {
+            r = c
+            g = x
+        }
+        1 => {
+            r = x
+            g = c
+        }
+        2 => {
+            g = c
+            b = x
+        }
+        3 => {
+            g = x
+            b = c
+        }
+        4 => {
+            r = x
+            b = c
+        }
+        5 => {
+            r = c
+            b = x
+        }
+    }
+    return clamp((r + m) * 255 / 10000, u8) << 16 | clamp((g + m) * 255 / 10000, u8) << 8 | clamp((b + m) * 255 / 10000, u8)
+}
+struct Len { unit: Unit, val: i32, ok: bool }
+fn css_length(s: []u8) -> Len {
+    let bad = Len(unit: Unit.Px, val: 0, ok: false)
+    if s.len == 0 or s.len > 60 { return bad }
+    if same_text(s, "auto") { return Len(unit: Unit.Auto, val: 0, ok: true) }
+    if starts_with(s, "calc(") or starts_with(s, "min(") or starts_with(s, "max(") or starts_with(s, "clamp(") {      // approximation: first readable value
+        var a = 0
+        while a < s.len and s[a] != '(' { a += 1 }
+        a = clamp(a + 1)
+        var b = a
+        while b < s.len and s[b] != ' ' and s[b] != ',' and s[b] != ')' { b += 1 }
+        if a < b and b <= s.len { return css_number(s[a..b]) }
+        return bad
+    }
+    return css_number(s)
+}
+fn css_number(s: []u8) -> Len {
+    let bad = Len(unit: Unit.Px, val: 0, ok: false)
+    var i = 0
+    var neg = false
+    if s.len > 0 { if s[0] == '-' or s[0] == '+' {
+        neg = s[0] == '-'
+        i = 1
+    } }
+    var v: 0..=100000000 = 0                           // in hundredths
+    var frac: 0..=2 = 0
+    var dot = false
+    var any = false
+    while i < s.len and ('0' <= s[i] <= '9' or s[i] == '.') {
+        if s[i] == '.' { dot = true } else {
+            any = true
+            if not dot { v = clamp(v * 10 + (s[i] - '0') * 100) } else if frac < 2 {
+                v = clamp(v + (s[i] - '0') * (if frac == 0 { 10 } else { 1 }))
+                frac += 1
+            }
+        }
+        i += 1
+    }
+    if not any { return bad }
+    let n: i32 = clamp(if neg { -v } else { v }, -10000000..=10000000)
+    if i > s.len { return bad }
+    return match s[i..s.len] {
+        "px" => Len(unit: Unit.Px, val: n / 100, ok: true)
+        "" => Len(unit: Unit.Px, val: n / 100, ok: v == 0)
+        "%" => Len(unit: Unit.Percent, val: n / 100, ok: true)
+        "em", "ex" => Len(unit: Unit.Em, val: n, ok: true)
+        "ch" => Len(unit: Unit.Em, val: n * 55 / 100, ok: true)
+        "rem" => Len(unit: Unit.Px, val: n * 16 / 100, ok: true)
+        "pt" => Len(unit: Unit.Px, val: n * 4 / 300, ok: true)
+        "vw", "vh", "dvh" => Len(unit: Unit.Percent, val: n / 100, ok: true)
+        else => bad
+    }
+}
+fn add_decl(p: Prop, u: Unit, v: i32, strong: bool) {
+    if decl_n < DECLS {
+        decls[decl_n] = Decl(prop: p, unit: u, val: v, strong: strong)
+        decl_n += 1
+    }
+}
+fn add_len(p: Prop, s: []u8, strong: bool) {
+    let l = css_length(s)
+    if l.ok { add_decl(p, l.unit, l.val, strong) }
+}
+// Word number k of a value (parentheses stay whole)
+struct Word { at: nat, end: nat }
+fn css_word(s: []u8, k: 0..=8) -> Word {
+    var i = 0
+    var left: 0..=8 = k
+    while i < s.len {
+        while i < s.len and is_space(s[i]) { i += 1 }
+        let a = i
+        var d = 0
+        while i < s.len and (d > 0 or not is_space(s[i])) {
+            if s[i] == '(' { d = clamp(d + 1) }
+            if s[i] == ')' { d = clamp(d - 1) }
+            i += 1
+        }
+        if a == i { break }
+        if left == 0 { return Word(at: a, end: i) }
+        left = clamp(left - 1)
+    }
+    return Word(at: 0, end: 0)
+}
+fn four(top_: Prop, right: Prop, bottom: Prop, left: Prop, s: []u8, strong: bool) {
+    var w: [4]Word = zero
+    var n: 0..=4 = 0
+    for k in 0..4 {
+        w[k] = css_word(s, k)
+        if w[k].end > w[k].at { n = clamp(n + 1) }
+    }
+    if n == 0 { return }
+    let r: 0..4 = if n > 1 { 1 } else { 0 }
+    let b: 0..4 = if n > 2 { 2 } else { 0 }
+    let l: 0..4 = if n > 3 { 3 } else { r }
+    side(top_, s, w[0], strong)
+    side(right, s, w[r], strong)
+    side(bottom, s, w[b], strong)
+    side(left, s, w[l], strong)
+}
+fn side(p: Prop, s: []u8, w: Word, strong: bool) { if w.at <= w.end and w.end <= s.len { add_len(p, s[w.at..w.end], strong) } }
+
+fn word_decl(p: Prop, v: i32, strong: bool) { add_decl(p, Unit.Word, v, strong) }
+
+fn border_value(s: []u8, a: Prop, b: Prop, c: Prop, d: Prop, strong: bool) {
+    var width: i32 = 3
+    var style = false
+    for k in 0..4 {
+        let w = css_word(s, k)
+        if w.at >= w.end or w.end > s.len { break }
+        let l = css_length(s[w.at..w.end])
+        if l.ok { width = if l.unit == Unit.Px { clamp(l.val, 0..=20) } else { 2 } } else if same_text(s[w.at..w.end], "none") or same_text(s[w.at..w.end], "hidden") { width = 0 } else {
+            let col = css_color(s[w.at..w.end])
+            if col == CLEAR_COLOR { width = 0 } else if col != NO_COLOR { add_decl(Prop.BColor, Unit.Color, clamp(col), strong) } else { style = true }
+        }
+    }
+    if not style and width == 3 { return }
+    add_decl(a, Unit.Px, width, strong)
+    add_decl(b, Unit.Px, width, strong)
+    add_decl(c, Unit.Px, width, strong)
+    add_decl(d, Unit.Px, width, strong)
+}
+fn css_value(name: []u8, v: []u8, strong: bool) {
+    match name {
+        "color" => {
+            let c = css_color(v)
+            if c < NO_COLOR { add_decl(Prop.Color, Unit.Color, clamp(c), strong) }
+        }
+        "background", "background-color" => {
+            for k in 0..4 {
+                let w = css_word(v, k)
+                if w.at < w.end and w.end <= v.len {
+                    let c = css_color(v[w.at..w.end])
+                    if c != NO_COLOR {
+                        add_decl(Prop.Background, Unit.Color, clamp(c), strong)
+                        return
+                    }
+                    if same_text(v[w.at..w.end], "none") { add_decl(Prop.Background, Unit.Color, CLEAR_COLOR, strong) }
+                }
+            }
+        }
+        "font-size" => {
+            let px = match v {
+                "small" => 13
+                "x-small", "xx-small" => 11
+                "medium" => 16
+                "large" => 18
+                "x-large" => 24
+                "xx-large" => 32
+                "smaller" => 13
+                "larger" => 19
+                else => 0
+            }
+            if px > 0 { add_decl(Prop.FontSize, Unit.Px, px, strong) } else { add_len(Prop.FontSize, v, strong) }
+        }
+        "font-weight" => word_decl(Prop.Bold, if same_text(v, "bold") or same_text(v, "bolder") or (parse_int(v) else 0) >= 600 { 1 } else { 0 }, strong)
+        "font-style" => word_decl(Prop.Italic, if same_text(v, "italic") or same_text(v, "oblique") { 1 } else { 0 }, strong)
+        "font-family" => word_decl(Prop.Mono, if contains(v, "mono") or contains(v, "courier") or contains(v, "consolas") { 1 } else { 0 }, strong)
+        "text-decoration", "text-decoration-line" => word_decl(Prop.Underline, if contains(v, "underline") { 1 } else if contains(v, "line-through") { 2 } else { 0 }, strong)
+        "text-transform" => word_decl(Prop.Upper, if same_text(v, "uppercase") { 1 } else { 0 }, strong)
+        "text-align" => word_decl(Prop.Align, if same_text(v, "center") { 1 } else if same_text(v, "right") or same_text(v, "end") { 2 } else { 0 }, strong)
+        "display" => {
+            let d = match v {
+                "none" => 0
+                "block", "flow-root" => 1
+                "inline" => 2
+                "inline-block", "inline-flex", "inline-table" => 3
+                "flex" => 4
+                "table" => 6
+                "table-row" => 7
+                "table-cell" => 8
+                "list-item" => 9
+                "grid", "inline-grid" => 5
+                "contents" => 2
+                else => 99
+            }
+            if d < 99 { word_decl(Prop.Display, d, strong) }
+        }
+        "position" => { if same_text(v, "absolute") or same_text(v, "fixed") { word_decl(Prop.Hide, 1, strong) } else { word_decl(Prop.Hide, 0, strong) } }
+        "visibility" => word_decl(Prop.Hide, if same_text(v, "hidden") or same_text(v, "collapse") { 1 } else { 0 }, strong)
+        "margin" => four(Prop.MTop, Prop.MRight, Prop.MBottom, Prop.MLeft, v, strong)
+        "margin-top" => add_len(Prop.MTop, v, strong)
+        "margin-right" => add_len(Prop.MRight, v, strong)
+        "margin-bottom" => add_len(Prop.MBottom, v, strong)
+        "margin-left" => add_len(Prop.MLeft, v, strong)
+        "margin-inline" => four(Prop.MLeft, Prop.MRight, Prop.MLeft, Prop.MRight, v, strong)
+        "margin-block" => four(Prop.MTop, Prop.MBottom, Prop.MTop, Prop.MBottom, v, strong)
+        "padding" => four(Prop.PTop, Prop.PRight, Prop.PBottom, Prop.PLeft, v, strong)
+        "padding-top" => add_len(Prop.PTop, v, strong)
+        "padding-right" => add_len(Prop.PRight, v, strong)
+        "padding-bottom" => add_len(Prop.PBottom, v, strong)
+        "padding-left" => add_len(Prop.PLeft, v, strong)
+        "padding-inline" => four(Prop.PLeft, Prop.PRight, Prop.PLeft, Prop.PRight, v, strong)
+        "padding-block" => four(Prop.PTop, Prop.PBottom, Prop.PTop, Prop.PBottom, v, strong)
+        "border" => border_value(v, Prop.BTop, Prop.BRight, Prop.BBottom, Prop.BLeft, strong)
+        "border-top" => border_value(v, Prop.BTop, Prop.BTop, Prop.BTop, Prop.BTop, strong)
+        "border-right" => border_value(v, Prop.BRight, Prop.BRight, Prop.BRight, Prop.BRight, strong)
+        "border-bottom" => border_value(v, Prop.BBottom, Prop.BBottom, Prop.BBottom, Prop.BBottom, strong)
+        "border-left" => border_value(v, Prop.BLeft, Prop.BLeft, Prop.BLeft, Prop.BLeft, strong)
+        "border-width" => four(Prop.BTop, Prop.BRight, Prop.BBottom, Prop.BLeft, v, strong)
+        "border-color" => {
+            let c = css_color(v)
+            if c < NO_COLOR { add_decl(Prop.BColor, Unit.Color, clamp(c), strong) }
+        }
+        "border-radius" => {
+            let w = css_word(v, 0)
+            if w.at < w.end and w.end <= v.len { add_len(Prop.Radius, v[w.at..w.end], strong) }
+        }
+        "width", "flex-basis" => add_len(Prop.Width, v, strong)
+        "max-width" => { if same_text(v, "none") { add_decl(Prop.MaxWidth, Unit.Auto, 0, strong) } else { add_len(Prop.MaxWidth, v, strong) } }
+        "height", "min-height" => add_len(Prop.Height, v, strong)
+        "white-space" => word_decl(Prop.Pre, if starts_with(v, "pre") { 1 } else { 0 }, strong)
+        "list-style", "list-style-type" => word_decl(Prop.List, if contains(v, "none") { 0 } else if contains(v, "decimal") { 2 } else { 1 }, strong)
+        "gap", "column-gap", "grid-gap" => {
+            let w = css_word(v, 0)
+            if w.at < w.end and w.end <= v.len { add_len(Prop.Gap, v[w.at..w.end], strong) }
+        }
+        "justify-content" => word_decl(Prop.Justify, if contains(v, "between") or contains(v, "around") or contains(v, "evenly") { 3 } else if contains(v, "center") { 1 } else if contains(v, "end") { 2 } else { 0 }, strong)
+        "align-items" => word_decl(Prop.Items, if contains(v, "center") { 1 } else { 0 }, strong)
+        "flex-wrap" => word_decl(Prop.Wrap, if same_text(v, "wrap") { 1 } else { 0 }, strong)
+        "flex-direction" => word_decl(Prop.Direction, if starts_with(v, "column") { 1 } else { 0 }, strong)
+        "flex", "flex-grow" => word_decl(Prop.Grow, if starts_with(v, "0") or starts_with(v, "none") or starts_with(v, "initial") { 0 } else { 1 }, strong)
+        "grid-template-columns" => {
+            var n: i32 = 0
+            for k in 0..8 { if css_word(v, k).end > 0 { n = k + 1 } }
+            if starts_with(v, "repeat(") {
+                let c = (v[7] else '0') - '0'
+                n = if 1 <= c <= 9 { c } else { 3 }
+            }
+            word_decl(Prop.Columns, n, strong)
+        }
+        else => { }
+    }
+}
+// Replaces var(--x, default) by its value; four levels at most.
+fn expand(src: []u8, mut out: [400]u8) -> 0..=400 {
+    var cur: [400]u8 = zero
+    var n: 0..=400 = 0
+    for c in src { if n < 400 {
+        cur[n] = c
+        n += 1
+    } }
+    for _ in 0..4 {
+        if not contains(cur[0..n], "var(") { break }
+        var res: [400]u8 = zero
+        var m: 0..=400 = 0
+        var i = 0
+        while i < n and i < 400 {
+            if matches(cur[0..n], i, "var(") {
+                var a = i + 4
+                while a < n and a < 400 and is_space(cur[a]) { a += 1 }
+                var b = a
+                while b < n and b < 400 and css_name(cur[b]) { b += 1 }
+                var d = 1
+                var e = b
+                while e < n and e < 400 and d > 0 {
+                    if cur[e] == '(' { d = clamp(d + 1) }
+                    if cur[e] == ')' { d = clamp(d - 1) }
+                    e += 1
+                }
+                var hit = false
+                if a < b and b <= 400 {
+                    let h = hash_text(cur[a..b])
+                    for k in 0..css_var_n {
+                        if css_vars[k].name == h and not hit {
+                            hit = true
+                            for z in 0..css_vars[k].len { if m < 400 {
+                                res[m] = css_src[css_vars[k].at + z] else ' '
+                                m += 1
+                            } }
+                        }
+                    }
+                }
+                if not hit {                           // fallback value after the comma
+                    var z = b
+                    while z < e and z < 400 and cur[z] != ',' { z += 1 }
+                    z = clamp(z + 1)
+                    while z + 1 < e and z < 400 { if m < 400 {
+                        res[m] = cur[z]
+                        m += 1
+                        z += 1
+                    } else { break } }
+                }
+                i = max(e, i + 1)
+            } else {
+                if m < 400 {
+                    res[m] = cur[i]
+                    m += 1
+                }
+                i += 1
+            }
+        }
+        cur = res
+        n = m
+    }
+    out = cur
+    return n
+}
+// List of declarations `name: value; ...`
+fn css_decls(s: []u8) {
+    var i = 0
+    while i < s.len {
+        i = css_skip(s, i)
+        let a = i
+        while i < s.len and css_name(s[i]) { i += 1 }
+        let b = i
+        while i < s.len and s[i] != ':' and s[i] != ';' { i += 1 }
+        if i >= s.len { return }
+        if s[i] == ';' or a == b {
+            i += 1
+            continue
+        }
+        i += 1
+        while i < s.len and is_space(s[i]) { i += 1 }
+        let v0 = i
+        var d = 0
+        while i < s.len and (s[i] != ';' or d > 0) {
+            if s[i] == '(' { d = clamp(d + 1) }
+            if s[i] == ')' { d = clamp(d - 1) }
+            i += 1
+        }
+        var v1 = i
+        i = clamp(i + 1)
+        var strong = false
+        if v0 <= v1 and v1 <= s.len {
+            while v1 > v0 and is_space(s[v1 - 1]) { v1 -= 1 }
+            if v1 > v0 + 10 {
+                if same_text(s[v1 - 10..v1], "!important") {
+                    strong = true
+                    v1 = v1 - 10
+                }
+            }
+            while v1 > v0 and is_space(s[v1 - 1]) { v1 -= 1 }
+            if a < b and b <= s.len and v1 - v0 < 400 {
+                if starts_with(s[a..b], "--") { continue }
+                var out: [400]u8 = zero
+                var n = expand(s[v0..v1], mut out)
+                var st = 0
+                while st < n and st < 400 and is_space(out[st]) { st += 1 }
+                while n > st and is_space(out[n - 1]) { n -= 1 }
+                if st <= n { css_value(s[a..b], out[st..n], strong) }
+            }
+        }
+    }
+}
+// ================================================================ selectors
+fn css_selector(s: []u8, first: 0..=DECLS, count: 0..=200) {
+    let start = part_n
+    var spec: u32 = 0
+    var i = 0
+    var child = false
+    var count_p: 0..=8 = 0
+    while i < s.len {
+        while i < s.len and is_space(s[i]) { i += 1 }
+        if i >= s.len { break }
+        if s[i] == '>' {
+            child = true
+            i += 1
+            continue
+        }
+        if s[i] == '+' or s[i] == '~' or count_p >= 8 or part_n >= PARTS {
+            part_n = start
+            return
+        }
+        var p = Part(tag: 99, id: 0, cls: [0, 0, 0], child: child, any: true)
+        child = false
+        var nc: 0..=3 = 0
+        while i < s.len and not is_space(s[i]) and s[i] != '>' and s[i] != '+' and s[i] != '~' {
+            let c = s[i]
+            if c == '*' {
+                i += 1
+                continue
+            }
+            if c == ':' {
+                if matches(s, i, ":link") or matches(s, i, ":root") or matches(s, i, ":visited") {
+                    if matches(s, i, ":root") { p.tag = T_HTML }
+                    i += 1
+                    while i < s.len and css_name(s[i]) { i += 1 }
+                    continue
+                }
+                part_n = start                         // dynamic states and pseudo-elements: ignored
+                return
+            }
+            if c == '[' or not (c == '.' or c == '#' or css_name(c)) {
+                part_n = start
+                return
+            }
+            let mark = c == '.' or c == '#'
+            if mark { i += 1 }
+            let a = i
+            while i < s.len and css_name(s[i]) { i += 1 }
+            if a == i {
+                part_n = start
+                return
+            }
+            p.any = false
+            if c == '.' {
+                if nc < 3 {
+                    p.cls[nc] = hash_text(s[a..i])
+                    nc += 1
+                }
+                spec = clamp(spec + 1000)
+            } else if c == '#' {
+                p.id = hash_text(s[a..i])
+                spec = clamp(spec + 1000000)
+            } else {
+                p.tag = tag_of(hash_lower(s[a..i]))
+                if p.tag == T_OTHER {
+                    part_n = start
+                    return
+                }
+                spec = clamp(spec + 1)
+            }
+        }
+        if part_n < PARTS {
+            parts[part_n] = p
+            part_n += 1
+            count_p += 1
+        }
+    }
+    if count_p == 0 or part_n == 0 or rule_n >= RULES { return }
+    rule_n += 1
+    let r = rule_n
+    let last = parts[part_n - 1]
+    rules[r] = Rule(part: start, count: count_p, spec: spec, decl: first, decls: count, next: 0)
+    let key = if last.id != 0 { last.id } else if last.cls[0] != 0 { last.cls[0] } else if last.tag < 98 { tag_hash[last.tag] } else { 0 }
+    if key == 0 {
+        rules[r].next = any_rules
+        any_rules = r
+    } else {
+        rules[r].next = buckets[key & 1023]
+        buckets[key & 1023] = r
+    }
+}
+fn css_vars_scan(s: []u8) {                            // the first definition is kept
+    var i = 0
+    while i + 4 < s.len {
+        if s[i] == '-' and s[i + 1] == '-' and (i == 0 or not css_name(s[i - 1])) and css_var_n < VARS {
+            let a = i
+            while i < s.len and css_name(s[i]) { i += 1 }
+            let b = i
+            while i < s.len and is_space(s[i]) { i += 1 }
+            if i < s.len {
+                if s[i] == ':' and a < b {
+                    let h = hash_text(s[a..b])
+                    i += 1
+                    let v = i
+                    while i < s.len and s[i] != ';' and s[i] != '}' { i += 1 }
+                    var known = false
+                    for k in 0..css_var_n { if css_vars[k].name == h { known = true } }
+                    if not known and i - v <= 400 {
+                        css_vars[css_var_n] = CssVar(name: h, at: clamp(v), len: clamp(i - v))
+                        css_var_n += 1
+                    }
+                }
+            }
+        } else { i += 1 }
+    }
+}
+fn css_rules(s: []u8, width: i32, depth: 0..=4) decreases depth {
+    var i = 0
+    while i < s.len {
+        i = css_skip(s, i)
+        if i >= s.len { return }
+        if s[i] == '}' or s[i] == ';' {
+            i += 1
+            continue
+        }
+        let a = i
+        while i < s.len and s[i] != '{' and s[i] != ';' and s[i] != '}' { i += 1 }
+        if i >= s.len { return }
+        if s[i] != '{' {
+            i += 1
+            continue
+        }
+        let open = i
+        let end = css_block_end(s, open)
+        i = clamp(end + 1)
+        if end <= open or end > s.len or a > open { continue }
+        if s[a] == '@' {
+            let into = matches(s, a, "@media") and media_ok(s[a..open], width) or matches(s, a, "@supports") or matches(s, a, "@layer")
+            if into and depth > 0 { css_rules(s[open + 1..end], width, depth - 1) }
+            continue
+        }
+        let first = decl_n
+        css_decls(s[open + 1..end])
+        let count = clamp(decl_n - first, 0..=200)
+        if count == 0 { continue }
+        var k = a
+        while k < open and k < s.len {
+            let from = k
+            var d = 0
+            while k < s.len and k < open and (s[k] != ',' or d > 0) {
+                if s[k] == '(' { d = clamp(d + 1) }
+                if s[k] == ')' { d = clamp(d - 1) }
+                k += 1
+            }
+            if from < k { css_selector(s[from..k], first, count) }
+            k = clamp(k + 1)
+        }
+    }
+}
+fn css_parse(width: i32) denies all {
+    css_clear()
+    css_vars_scan(css_src[0..css_n])
+    for i in 0..css_parts_n { css_parts[i].done = false }
+    for _ in 0..css_parts_n {
+        var pick: 0..=200 = 200
+        for i in 0..css_parts_n { if not css_parts[i].done { if pick == 200 { pick = i } else if pick < 200 { if css_parts[i].rank < css_parts[pick].rank { pick = i } } } }
+        if pick >= 200 { return }
+        css_parts[pick].done = true
+        let a = css_parts[pick].at
+        let b = min(a + css_parts[pick].len, CSS_MAX)
+        if a <= b { css_rules(css_src[a..b], width, 4) }
+    }
+}

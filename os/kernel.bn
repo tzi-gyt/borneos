@@ -1,0 +1,392 @@
+// BorneOS: entry point, event loop, screen composition
+import "tls.bn"
+import "inflate.bn"
+import "stats.bn"
+import "fonts.bn"
+import "hw.bn"
+import "gfx.bn"
+import "input.bn"
+import "disk.bn"
+import "fs.bn"
+import "wm.bn"
+import "term.bn"
+import "edit.bn"
+import "apps.bn"
+import "nic.bn"
+import "rng.bn"
+import "net.bn"
+import "url.bn"
+import "http.bn"
+import "webfonts.bn"
+import "html.bn"
+import "css.bn"
+import "layout.bn"
+import "img.bn"
+import "search.bn"
+import "web.bn"
+import "self/lex.bn"
+import "self/parse.bn"
+import "self/prove.bn"
+import "self/types.bn"
+import "self/gen.bn"
+import "self/flow.bn"
+import "self/keep.bn"
+import "self/vm.bn"
+import "self/jit.bn"
+import "self/ext.bn"
+import "native.bn"
+import "ide.bn"
+import "ide_ui.bn"
+import "extensions.bn"
+import "perf.bn"
+
+var shown_x: i32 = W / 2                   // position of the cursor on the screen
+var shown_y: i32 = H / 2
+var bar_min: 0..60 = 0
+var bar_date: Date = Date(year: 2026, month: 1, day: 1, hour: 0, min: 0, sec: 0)
+
+fn draw_app(a: App, active: bool) {
+    let t0 = cycles()
+    let w = wins[a.index]
+    draw_frame(a.index, active)
+    let x = w.x
+    let y = w.y + TITLE
+    let h = w.h - TITLE
+    let old = set_clip(x, y, w.w, h)
+    match a {
+        App.Term => term_draw(x, y, w.w, h, active)
+        App.Files => files_draw(x, y, w.w, h)
+        App.Edit => edit_draw(x, y, w.w, h, active)
+        App.Monitor => monitor_draw(x, y, w.w, h)
+        App.Torus => torus_draw(x, y)
+        App.Snake => snake_draw(x, y)
+        App.Paint => paint_draw(x, y)
+        App.Calc => calc_draw(x, y)
+        App.About => about_draw(x, y)
+        App.Web => web_draw(x, y, w.w, h, active)
+        App.Ide => ide_draw(x, y, w.w, h, active)
+        App.Plugs => plugs_draw(x, y, w.w, h)
+    }
+    clip = old
+    draw_grip(a.index)
+    charge(a, t0)
+}
+fn charge(a: App, t0: u64) {
+    app_cycles[a.index] = clamp(app_cycles[a.index] + max(cycles() - t0, 0))
+}
+
+fn latin_label(t: Text) {                  // file names and text mix: spacing and accents are handled by label
+    let w = clamp(text_width(Font.Ui, t.buf[0..t.len]), 0..=600)
+    round_rect(W / 2 - w / 2 - 14, 4, w + 28, 22, 10, 0xFF22343C, 255, false)
+    label(Font.Ui, W / 2 - w / 2, 6, t, AMBER)
+}
+fn draw_bar() {
+    fill_rect(0, 0, W, BAR, 0xFF0B161C)
+    logo(24, 15, 0.62, AMBER)
+    text(Font.Bold, 44, 6, "BorneOS", PAPER)
+    if let a = front() { text(Font.Ui, 124, 6, TITLES[a], 0xFFA9B6B8) }
+    if plug_note_end > 0 { latin_label(plug_note) }
+    var t: Text = zero
+    date_text(mut t, bar_date)
+    text_str(mut t, "   ")
+    clock_text(mut t, bar_date)
+    label(Font.Ui, W - 24 - text_width(Font.Ui, t.buf[0..t.len]), 6, t, PAPER)
+    t = zero
+    format(mut t, "{cpu_now} %")
+    label(Font.Ui, W - 230, 6, t, 0xFFA9B6B8)
+    round_rect(W - 294, 11, 54, 8, 4, 0xFF22343C, 255, false)
+    round_rect(W - 294, 11, 8 + cpu_now * 46 / 100, 8, 4, AMBER, 255, false)
+}
+
+// Redraws an area, back to front, starting from the first window that covers it entirely.
+fn compose(r: Rect) {
+    clip = r
+    var from: 0..=APPS = 0
+    var covered = false
+    for k in 0..APPS {
+        let w = wins[order[k]]
+        if w.open and r.x0 >= w.x and r.x1 <= w.x + w.w and r.y0 >= w.y + TITLE and r.y1 <= w.y + w.h - 11 {
+            from = k
+            covered = true
+        }
+    }
+    if not covered { paint_wallpaper() }
+    let top = front() else 0
+    for k in from..APPS {
+        let a = order[k]
+        let w = wins[a]
+        if w.open and r.x1 > w.x - 22 and r.x0 < w.x + w.w + 22 and r.y1 > w.y - 16 and r.y0 < w.y + w.h + 28 and not hidden(k, r) { draw_app(ALL[a], a == top) }
+    }
+    if r.y1 > H - DOCK_H - 14 { draw_dock() }
+    if r.y0 < BAR { draw_bar() }
+    clip = Rect(x0: 0, y0: 0, x1: W, y1: H)
+}
+
+// Is the window of rank k, shadow included, entirely under a higher window, inside area r?
+fn hidden(k: 0..APPS, r: Rect) -> bool {
+    let w = wins[order[k]]
+    let x0 = max(w.x - 22, r.x0)
+    let x1 = min(w.x + w.w + 22, r.x1)
+    let y0 = max(w.y - 16, r.y0)
+    let y1 = min(w.y + w.h + 28, r.y1)
+    for j in k + 1..APPS {
+        let t = wins[order[j]]
+        if t.open and x0 >= t.x and x1 <= t.x + t.w and y0 >= t.y + TITLE and y1 <= t.y + t.h - 11 { return true }
+    }
+    return false
+}
+fn flush_screen() {
+    let moved = shown_x != mouse_x or shown_y != mouse_y
+    let some = not empty(dirty)
+    if not moved and not some { return }
+    let r = dirty
+    dirty = Rect(x0: 0, y0: 0, x1: 0, y1: 0)
+    if some {
+        let c0 = cycles()
+        compose(r)
+        plug_drawn(clamp(max(cycles() - c0, 0)), clamp(max(r.x1 - r.x0, 0) * max(r.y1 - r.y0, 0)))
+        frames = clamp(frames + 1)
+    }
+    let old = rect(shown_x, shown_y, 12, 19)
+    shown_x = mouse_x
+    shown_y = mouse_y
+    stamp_cursor(shown_x, shown_y)
+    if some { present(r) }
+    if moved {
+        present(old)
+        present(rect(shown_x, shown_y, 12, 19))
+    }
+    unstamp_cursor(shown_x, shown_y)
+}
+
+fn on_press() {
+    let x = mouse_x
+    let y = mouse_y
+    if let a = dock_at(x, y) {
+        open_app(ALL[a])
+        return
+    }
+    if y < BAR {
+        if x < 120 { open_app(App.About) }
+        return
+    }
+    let a = win_at(x, y) else return
+    if (front() else 0) != a {
+        raise_win(a)
+        plug_arrange()
+    }
+    let w = wins[a]
+    let px = x - w.x
+    let py = y - w.y
+    if py < TITLE {
+        if px < 36 {
+            close_app(a)
+            return
+        }
+        drag = Drag.Move
+        drag_dx = px
+        drag_dy = py
+        return
+    }
+    if RESIZABLE[a] and px > w.w - 16 and py > w.h - 16 {
+        drag = Drag.Resize
+        drag_dx = w.w - px
+        drag_dy = w.h - py
+        return
+    }
+    let cy = py - TITLE
+    match ALL[a] {
+        App.Files => files_click(px, cy, w.w, w.h - TITLE)
+        App.Paint => paint_click(px, cy)
+        App.Calc => calc_click(px, cy)
+        App.About => about_click(px, cy)
+        App.Snake => { if snake_dead { snake_reset() } }
+        App.Web => web_click(px, cy, w.w, w.h - TITLE)
+        App.Ide => ide_click(px, cy, w.w, w.h - TITLE)
+        App.Plugs => plugs_click(px, cy, w.w, w.h - TITLE)
+        else => { }
+    }
+}
+fn on_move() {
+    let a = front() else return
+    match drag {
+        Drag.Move => {
+            damage_win(a)
+            wins[a].x = clamp(mouse_x - drag_dx)
+            wins[a].y = clamp(max(mouse_y - drag_dy, BAR))
+            damage_win(a)
+        }
+        Drag.Resize => {
+            damage_win(a)
+            let w = wins[a]
+            wins[a].w = clamp(max(mouse_x - w.x + drag_dx, 360))
+            wins[a].h = clamp(max(mouse_y - w.y + drag_dy, 240))
+            damage_win(a)
+        }
+        Drag.None => {
+            if (front() else 0) == App.Web.index {
+                let g = wins[App.Web.index]
+                if grab_bar { drag_bar(clamp(mouse_y - g.y - TITLE), clamp(g.h - TITLE)) } else { web_hover(clamp(mouse_x - g.x), clamp(mouse_y - g.y - TITLE)) }
+            }
+            if ide_front() {
+                let g = wins[App.Ide.index]
+                ide_drag(clamp(mouse_x - g.x), clamp(mouse_y - g.y - TITLE))
+            }
+            if painting {
+                let w = wins[App.Paint.index]
+                paint_to(clamp(mouse_x - w.x - 10), clamp(mouse_y - w.y - TITLE - 48))
+            }
+        }
+    }
+}
+fn on_key(k: Key) {
+    let a = front() else return
+    if a == App.Ide.index {                // the studio keeps Escape and Tab for itself
+        ide_key(k)
+        return
+    }
+    match k {
+        Key.Esc => {
+            close_app(a)
+            return
+        }
+        Key.Tab => {
+            for j in 0..APPS {
+                if wins[order[j]].open {
+                    raise_win(order[j])
+                    return
+                }
+            }
+            return
+        }
+        else => { }
+    }
+    match ALL[a] {
+        App.Term => term_key(k)
+        App.Edit => edit_key(k)
+        App.Calc => calc_key(k)
+        App.Web => web_key(k)
+        App.Ide => ide_key(k)
+        App.Snake => {
+            match k {
+                Key.Up => snake_turn(0, -1)
+                Key.Down => snake_turn(0, 1)
+                Key.Left => snake_turn(-1, 0)
+                Key.Right => snake_turn(1, 0)
+                Key.Enter => { if snake_dead { snake_reset() } }
+                else => { }
+            }
+        }
+        else => { }
+    }
+}
+
+keep var boots: u32 = 0                    // starts since installation
+export fn kmain() -> never {
+    boot_start = cycles()
+    machine_setup()
+    boot_mark("hardware")
+    print("BorneOS: {mem_total / 1048576} MiB, screen {fb_addr}")
+    init_shadow()
+    ink_setup()
+    make_wallpaper()
+    boot_mark("wallpaper")
+    native_setup()
+    disk_setup()
+    fs_init()
+    keep_boot()
+    boots = clamp(boots + 1)
+    boot_mark("disk")
+    term_init()
+    torus_init()
+    web_setup()
+    boot_mark("applications")
+    net_setup()
+    boot_mark("network")
+    plug_boot()
+    boot_mark("extensions")
+    let d0 = read_date()
+    wall_offset = clamp(unix_time(d0.year, d0.month, d0.day, d0.hour, d0.min, d0.sec) - ticks / 100)
+    snake_reset()
+    bar_date = read_date()
+    open_app(App.Term)
+    mouse_tail = mouse_head                // forgets the initialisation answers
+    boot_mark("dates")
+    print("BorneOS: ready")
+    var busy: u64 = 0
+    var idle_c: u64 = 0
+    var next_second: u64 = clamp(ticks + 50)
+    var next_torus: u64 = 0
+    var next_snake: u64 = 0
+    while true {
+        var t0 = cycles()
+        while true {
+            let k = next_key() else break
+            if plug_key(k) { continue }
+            match k {
+                Key.F(n) => {
+                    if n == 12 and not ide_front() {  // in the studio: go to the definition
+                        open_app(App.Plugs)
+                        continue
+                    }
+                }
+                else => { }
+            }
+            on_key(k)
+        }
+        while true {
+            match next_mouse() {
+                MouseEvent.None => break
+                MouseEvent.Moved => on_move()
+                MouseEvent.Pressed => on_press()
+                MouseEvent.Released => {
+                    drag = Drag.None
+                    painting = false
+                    grab_bar = false
+                    selecting = false
+                }
+            }
+        }
+        if wheel != 0 {
+            if (front() else 0) == App.Web.index { web_scroll(clamp(wheel * 70)) }
+            if ide_front() { ide_wheel(clamp(wheel)) }
+            wheel = 0
+        }
+        let w0 = cycles()
+        web_poll()
+        if http_busy() { charge(App.Web, w0) }
+        let w1 = cycles()
+        ide_poll()
+        charge(App.Ide, w1)
+        let w2 = cycles()
+        plug_poll()
+        charge(App.Plugs, w2)
+        let now = ticks
+        if wins[App.Torus.index].open and now >= next_torus {
+            next_torus = clamp(now + 4)
+            let c0 = cycles()
+            torus_step()
+            charge(App.Torus, c0)
+        }
+        if wins[App.Snake.index].open and now >= next_snake {
+            next_snake = clamp(now + 12)
+            if (front() else 0) == App.Snake.index { snake_step() }
+        }
+        if now >= next_second {
+            next_second = clamp(now + 50)
+            monitor_push(clamp(busy / ((busy / 100 + idle_c / 100) + 1)))
+            busy = 0
+            idle_c = 0
+            fps = clamp(frames * 2)
+            frames = 0
+            bar_date = read_date()
+            damage(W - 300, 0, 300, BAR)
+        }
+        flush_screen()
+        let t1 = cycles()
+        busy = clamp(busy + max(t1 - t0, 0))
+        if vstate != Vs.Running { idle() }  // a studio program is running: no nap
+        t0 = cycles()
+        idle_c = clamp(idle_c + max(t0 - t1, 0))
+    }
+}

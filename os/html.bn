@@ -1,0 +1,491 @@
+// BorneOS: HTML parsing. No JavaScript is ever read, stored or run.
+// `denies all`: proven at compile time that this code reaches neither network, disk, screen nor raw memory.
+const NODES = 65000
+const ATTRS = 60000
+const TXT = 4194304
+const CSS_MAX = 1048576
+
+type NodeId = 0..=NODES                    // 0: none; 1: root
+const TAGS: [98]str = ["#text", "html", "head", "body", "title", "style", "script", "a", "p", "div", "span", "br", "hr", "img", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table", "thead", "tbody", "tfoot", "tr", "td", "th", "b", "strong", "i", "em", "u", "s", "del", "code", "pre", "kbd", "samp", "tt", "blockquote", "form", "input", "button", "textarea", "select", "option", "label", "nav", "header", "footer", "main", "section", "article", "aside", "figure", "figcaption", "dl", "dt", "dd", "small", "big", "sub", "sup", "center", "font", "cite", "q", "abbr", "address", "details", "summary", "template", "noscript", "svg", "iframe", "video", "audio", "canvas", "object", "embed", "link", "meta", "base", "caption", "col", "colgroup", "wbr", "mark", "ins", "var", "dfn", "time", "picture", "source", "math"]
+const T_TEXT = 0
+const T_HTML = 1
+const T_HEAD = 2
+const T_BODY = 3
+const T_TITLE = 4
+const T_STYLE = 5
+const T_SCRIPT = 6
+const T_A = 7
+const T_P = 8
+const T_BR = 11
+const T_HR = 12
+const T_IMG = 13
+const T_UL = 14
+const T_OL = 15
+const T_LI = 16
+const T_H1 = 17
+const T_H6 = 22
+const T_TABLE = 23
+const T_THEAD = 24
+const T_TFOOT = 26
+const T_TR = 27
+const T_TD = 28
+const T_TH = 29
+const T_PRE = 38
+const T_FORM = 43
+const T_INPUT = 44
+const T_BUTTON = 45
+const T_TEXTAREA = 46
+const T_SELECT = 47
+const T_OPTION = 48
+const T_DT = 60
+const T_DD = 61
+const T_DETAILS = 72
+const T_SUMMARY = 73
+const T_TEMPLATE = 74
+const T_NOSCRIPT = 75
+const T_SVG = 76
+const T_CANVAS = 80
+const T_LINK = 83
+const T_META = 84
+const T_BASE = 85
+const T_OTHER = 98
+
+enum Attr { Id, Class, Href, Src, Alt, Style, Type, Name, Value, Action, Method, Placeholder, Width, Height, Rel, Content, Colspan, Align, Bgcolor, Color, Hidden, HttpEquiv, Checked, Open, Start, Media, Title, Border, Datetime }
+
+struct Node { tag: 0..=98, parent: NodeId, first: NodeId, last: NodeId, next: NodeId, at: 0..=TXT, len: 0..=TXT, name: u32, id: u32 }
+struct AttrVal { name: Attr, at: 0..=TXT, len: 0..=TXT }
+
+var nodes: [NODES + 1]Node = zero
+var node_n: NodeId = 0
+var attrs: [ATTRS]AttrVal = zero
+var attr_n: 0..=ATTRS = 0
+var txt: [TXT]u8 = zero                    // texts and values, UTF-8, entities decoded
+var txt_n: 0..=TXT = 0
+var css_src: [CSS_MAX]u8 = zero
+var css_n: 0..=CSS_MAX = 0
+struct Sheet { rank: NodeId, at: 0..=CSS_MAX, len: 0..=CSS_MAX, done: bool }
+var css_parts: [200]Sheet = zero            // document order decides, not arrival order
+var css_parts_n: 0..=200 = 0
+var title_at: 0..=TXT = 0
+var title_len: 0..=TXT = 0
+var scripts_blocked: u32 = 0
+var tag_hash: [98]u32 = zero
+var tag_index: [256]0..=98 = zero          // first try by hashing
+var opened: [200]NodeId = zero
+var opened_n: 0..=200 = 0
+var body_id: NodeId = 0
+
+fn html_setup() {
+    for i in 0..98 { tag_hash[i] = hash_text(TAGS[i]) }
+    for i in reversed 0..98 { tag_index[tag_hash[i] & 255] = i }
+}
+fn hash_lower(s: []u8) -> u32 {
+    var h: u32 = 2166136261
+    for c in s { h = wrap((h ^ lower(c)) * 16777619) }
+    return h
+}
+fn tag_of(h: u32) -> 0..=98 {
+    let q = tag_index[h & 255]
+    if q < 98 { if tag_hash[q] == h { return q } }
+    for i in 0..98 { if tag_hash[i] == h { return i } }
+    return T_OTHER
+}
+fn void_tag(t: 0..=98) -> bool {
+    return match t {
+        11, 12, 13, 44, 82, 83, 84, 85, 87, 89, 96 => true
+        else => false
+    }
+}
+fn block_tag(t: 0..=98) -> bool {
+    return match t {
+        8, 9, 12, 14, 15, 17..24, 38, 42, 43, 50..62, 66, 71, 72 => true
+        else => false
+    }
+}
+fn is_space(c: u8) -> bool { return c == ' ' or c == '\n' or c == '\t' or c == '\r' or c == 12 }
+
+fn txt_push(c: u8) {
+    if txt_n < TXT {
+        txt[txt_n] = c
+        txt_n += 1
+    }
+}
+fn txt_code(c: u32) {                      // code point -> UTF-8
+    if c < 128 { txt_push(clamp(c)) } else if c < 0x800 {
+        txt_push(0xC0 | c >> 6)
+        txt_push(0x80 | c & 63)
+    } else if c < 0x10000 {
+        txt_push(0xE0 | c >> 12)
+        txt_push(0x80 | c >> 6 & 63)
+        txt_push(0x80 | c & 63)
+    } else if c < 0x110000 {
+        txt_push(0xF0 | c >> 18)
+        txt_push(0x80 | c >> 12 & 63)
+        txt_push(0x80 | c >> 6 & 63)
+        txt_push(0x80 | c & 63)
+    }
+}
+const ENTITIES: [64]str = ["amp", "lt", "gt", "quot", "apos", "nbsp", "copy", "reg", "trade", "hellip", "mdash", "ndash", "lsquo", "rsquo", "ldquo", "rdquo", "laquo", "raquo", "bull", "middot", "times", "divide", "deg", "euro", "pound", "yen", "cent", "sect", "para", "larr", "rarr", "uarr", "darr", "eacute", "egrave", "ecirc", "agrave", "acirc", "ccedil", "ocirc", "ucirc", "ugrave", "icirc", "iuml", "euml", "Eacute", "Agrave", "auml", "ouml", "uuml", "szlig", "ntilde", "frac12", "infin", "ne", "le", "ge", "minus", "plusmn", "check", "star", "shy", "zwnj", "ensp"]
+const ENTITY_CODES: [64]u32 = [38, 60, 62, 34, 39, 160, 169, 174, 8482, 8230, 8212, 8211, 8216, 8217, 8220, 8221, 171, 187, 8226, 183, 215, 247, 176, 8364, 163, 165, 162, 167, 182, 8592, 8594, 8593, 8595, 233, 232, 234, 224, 226, 231, 244, 251, 249, 238, 239, 235, 201, 192, 228, 246, 252, 223, 241, 189, 8734, 8800, 8804, 8805, 8722, 177, 10003, 9733, 173, 8204, 32]
+
+// Decodes the entity starting at the `&` in s[at]; returns the number of bytes consumed.
+fn entity(s: []u8, at: nat) -> 1..=40 {
+    if at + 1 >= s.len {
+        txt_push('&')
+        return 1
+    }
+    var e: nat = at + 1
+    while e < s.len and e < at + 34 and (is_alnum(s[e]) or s[e] == '#') { e += 1 }
+    let semi = (s[e] else 0) == ';'
+    if e <= at + 1 or e > s.len {
+        txt_push('&')
+        return 1
+    }
+    let used: 1..=40 = clamp(e - at + (if semi { 1 } else { 0 }))
+    if s[at + 1] == '#' {
+        var v: u32 = 0
+        let hex = lower(s[at + 2] else 0) == 'x'
+        for i in at + (if hex { 3 } else { 2 })..e {
+            let c = lower(s[i])
+            let d = if '0' <= c <= '9' { c - '0' } else if 'a' <= c <= 'f' { c - 87 } else { 0 }
+            v = clamp(v * (if hex { 16 } else { 10 }) + d, 0..0x200000)
+        }
+        if v == 0 or 0xD800 <= v < 0xE000 or v >= 0x110000 { v = 0xFFFD }
+        if 128 <= v < 160 { v = cp1252(v & 31) }
+        txt_code(v)
+        return used
+    }
+    for i in 0..64 {
+        if bytes_equal(s[at + 1..e], ENTITIES[i]) {
+            txt_code(ENTITY_CODES[i])
+            return used
+        }
+    }
+    txt_push('&')
+    return 1
+}
+fn is_alnum(c: u8) -> bool { return 'a' <= c <= 'z' or 'A' <= c <= 'Z' or '0' <= c <= '9' }
+fn cp1252(i: 0..32) -> u32 {
+    let t: [32]u16 = [8364, 129, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 141, 381, 143, 144, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 157, 382, 376]
+    return t[i]
+}
+// Copies text while decoding entities and the legacy character set.
+fn store_text(s: []u8, latin1: bool, raw: bool) {
+    var i = 0
+    while i < s.len {
+        let c = s[i]
+        if c == '&' and not raw { i += entity(s, i) } else {
+            if c == 0 { txt_push(' ') } else if c >= 128 and latin1 { txt_code(if c < 160 { cp1252(c & 31) } else { c }) } else { txt_push(c) }
+            i += 1
+        }
+    }
+}
+
+fn new_node(tag: 0..=98, parent: NodeId) -> NodeId {
+    if node_n >= NODES { return 0 }
+    node_n += 1
+    let n = node_n
+    nodes[n] = Node(tag: tag, parent: parent, first: 0, last: 0, next: 0, at: attr_n, len: 0, name: 0, id: 0)
+    if parent != 0 {
+        let l = nodes[parent].last
+        if l == 0 { nodes[parent].first = n } else { nodes[l].next = n }
+        nodes[parent].last = n
+    }
+    return n
+}
+fn top() -> NodeId { return if opened_n > 0 { opened[opened_n - 1] } else { 1 } }
+fn close_until(tag: 0..=98, stop_a: 0..=98, stop_b: 0..=98) -> bool {
+    for k in reversed 1..opened_n {
+        let t = nodes[opened[k]].tag
+        if t == tag {
+            opened_n = k
+            return true
+        }
+        if t == stop_a or t == stop_b { return false }
+    }
+    return false
+}
+fn attr_find(n: NodeId, a: Attr) -> 0..=ATTRS {
+    if nodes[n].tag == T_TEXT { return ATTRS }
+    let s = nodes[n].at
+    for i in s..s + nodes[n].len { if i < ATTRS { if attrs[i].name == a { return i } } }
+    return ATTRS
+}
+fn has_attr(n: NodeId, a: Attr) -> bool { return attr_find(n, a) < ATTRS }
+fn attr_is(n: NodeId, a: Attr, v: str) -> bool {
+    let i = attr_find(n, a)
+    if i >= ATTRS { return false }
+    let s = attrs[i].at
+    let e = s + attrs[i].len
+    if e > TXT { return false }
+    return same_text(txt[s..e], v)
+}
+fn attr_int(n: NodeId, a: Attr) -> 0..=10000 {
+    let i = attr_find(n, a)
+    if i >= ATTRS { return 0 }
+    var v: 0..=10000 = 0
+    let s = attrs[i].at
+    for k in s..s + attrs[i].len {
+        let c = txt[k] else 0
+        if c < '0' or c > '9' { break }
+        v = clamp(v * 10 + c - '0')
+    }
+    return v
+}
+fn attr_kind(s: []u8) -> ?Attr {
+    var b: [12]u8 = zero
+    if s.len > 12 { return none }
+    for i in 0..s.len { b[i] = lower(s[i]) }
+    return match b[0..s.len] {
+        "id" => Attr.Id
+        "class" => Attr.Class
+        "href" => Attr.Href
+        "src" => Attr.Src
+        "alt" => Attr.Alt
+        "style" => Attr.Style
+        "type" => Attr.Type
+        "name" => Attr.Name
+        "value" => Attr.Value
+        "action" => Attr.Action
+        "method" => Attr.Method
+        "placeholder" => Attr.Placeholder
+        "width" => Attr.Width
+        "height" => Attr.Height
+        "rel" => Attr.Rel
+        "content" => Attr.Content
+        "colspan" => Attr.Colspan
+        "align" => Attr.Align
+        "bgcolor" => Attr.Bgcolor
+        "color" => Attr.Color
+        "hidden" => Attr.Hidden
+        "http-equiv" => Attr.HttpEquiv
+        "checked" => Attr.Checked
+        "open" => Attr.Open
+        "start" => Attr.Start
+        "media" => Attr.Media
+        "title" => Attr.Title
+        "border" => Attr.Border
+        else => none
+    }
+}
+fn need_body() {                           // <body> is optional in HTML
+    if body_id != 0 or opened_n == 0 { return }
+    let n = new_node(T_BODY, 1)
+    if n == 0 { return }
+    body_id = n
+    opened_n = 2
+    opened[1] = n
+}
+fn head_tag(t: 0..=98) -> bool { return 1 <= t <= 6 or 74 <= t <= 75 or 83 <= t <= 85 }
+fn add_text(s: []u8, latin1: bool) {
+    var blank = true
+    for c in s { if not is_space(c) { blank = false } }
+    if not blank { need_body() }
+    let parent = top()
+    if blank and s.len == 0 { return }
+    let pt = nodes[parent].tag
+    if blank and (pt == T_TABLE or pt == T_TR or 24 <= pt <= 26 or pt == T_HTML or pt == T_HEAD) { return }
+    let n = new_node(T_TEXT, parent)
+    if n == 0 { return }
+    let at = txt_n
+    store_text(s, latin1, false)
+    nodes[n].at = at
+    nodes[n].len = clamp(txt_n - at)
+}
+// Implicit closings of HTML
+fn auto_close(t: 0..=98) {
+    if block_tag(t) or t == T_TABLE or t == T_LI { _ = close_until(T_P, T_TD, T_TH) }
+    if t == T_LI { _ = close_until(T_LI, T_UL, T_OL) }
+    if t == T_DT or t == T_DD { if not close_until(T_DT, 59, T_TD) { _ = close_until(T_DD, 59, T_TD) } }
+    if t == T_OPTION { _ = close_until(T_OPTION, T_SELECT, T_SELECT) }
+    if t == T_TD or t == T_TH { if not close_until(T_TD, T_TR, T_TABLE) { _ = close_until(T_TH, T_TR, T_TABLE) } }
+    if t == T_TR { _ = close_until(T_TR, T_TABLE, T_TABLE) }
+    if 24 <= t <= 26 { for k in 24..27 { _ = close_until(k, T_TABLE, T_TABLE) } }
+}
+fn html_clear() denies all {
+    node_n = 0
+    attr_n = 0
+    txt_n = 1
+    css_n = 0
+    css_parts_n = 0
+    title_len = 0
+    opened_n = 0
+    body_id = 0
+    scripts_blocked = 0
+    let root = new_node(T_HTML, 0)
+    opened[0] = root
+    opened_n = 1
+}
+fn css_add(rank: NodeId, s: []u8) denies all {
+    if css_parts_n >= 200 { return }
+    let from = css_n
+    for c in s { if css_n < CSS_MAX {
+        css_src[css_n] = c
+        css_n += 1
+    } }
+    if css_n < CSS_MAX {
+        css_src[css_n] = '\n'
+        css_n += 1
+    }
+    css_parts[css_parts_n] = Sheet(rank: rank, at: from, len: clamp(css_n - from), done: false)
+    css_parts_n += 1
+}
+fn find_end(s: []u8, at: nat, name: str) -> nat {      // position of "</name", or the end
+    var i = at
+    while i < s.len {
+        if s[i] == '<' and (s[i + 1] else 0) == '/' {
+            let a = i + 2
+            let b = a + name.len
+            if b <= s.len { if same_text(s[a..b], name) { return i } }
+        }
+        i += 1
+    }
+    return s.len
+}
+fn html_parse(s: []u8, latin1: bool) denies all {
+    var i = 0
+    while i < s.len {
+        var e: nat = i
+        while e < s.len and (s[e] != '<' or not tag_starts(s[e + 1] else ' ')) { e += 1 }
+        if e > i { add_text(s[i..e], latin1) }
+        if e >= s.len { return }
+        i = e
+        let c = s[i + 1] else ' '
+        if c == '!' or c == '?' {
+            if (s[i + 2] else 0) == '-' and (s[i + 3] else 0) == '-' {
+                i = clamp(i + 4)
+                while i < s.len and not ((s[i]) == '-' and (s[i + 1] else 0) == '-' and (s[i + 2] else 0) == '>') { i += 1 }
+                i = clamp(i + 3)
+            } else {
+                while i < s.len and s[i] != '>' { i += 1 }
+                i = clamp(i + 1)
+            }
+            continue
+        }
+        let closing = c == '/'
+        i = clamp(i + (if closing { 2 } else { 1 }))
+        var ne: nat = i
+        while ne < s.len and not is_space(s[ne]) and s[ne] != '>' and s[ne] != '/' { ne += 1 }
+        if ne <= i or ne > s.len { continue }
+        let h = hash_lower(s[i..ne])
+        let t = tag_of(h)
+        i = ne
+        if closing {
+            while i < s.len and s[i] != '>' { i += 1 }
+            i = clamp(i + 1)
+            if t == T_BR or void_tag(t) { continue }
+            if t == T_OTHER { close_other(h) } else if t == T_TABLE { _ = close_until(t, T_OTHER, T_OTHER) } else if t != T_HTML and t != T_BODY { _ = close_until(t, T_TABLE, if t == T_TR or 24 <= t <= 26 { T_TABLE } else { T_TD }) }
+            continue
+        }
+        if not head_tag(t) { need_body() }
+        if t != T_TEXT { auto_close(t) }
+        let twin: NodeId = if t == T_HTML { 1 } else if t == T_BODY { body_id } else { 0 }
+        if t == T_BODY and body_id == 0 { opened_n = 1 }
+        let deep = opened_n >= 199
+        let n = if twin != 0 { new_node(T_TEMPLATE, 0) } else { new_node(t, top()) }
+        // attributes
+        var selfclose = false
+        while i < s.len and s[i] != '>' {
+            if is_space(s[i]) or s[i] == '/' {
+                selfclose = s[i] == '/'
+                i += 1
+                continue
+            }
+            selfclose = false
+            let a = i
+            while i < s.len and not is_space(s[i]) and s[i] != '=' and s[i] != '>' and s[i] != '/' { i += 1 }
+            if i == a { i += 1 }
+            let b = min(i, s.len)
+            while i < s.len and is_space(s[i]) { i += 1 }
+            var v0: nat = i
+            var v1: nat = i
+            if (s[i] else 0) == '=' {
+                i = clamp(i + 1)
+                while i < s.len and is_space(s[i]) { i += 1 }
+                let q = s[i] else 0
+                if q == '"' or q == '\'' {
+                    i = clamp(i + 1)
+                    v0 = i
+                    while i < s.len and s[i] != q { i += 1 }
+                    v1 = i
+                    i = clamp(i + 1)
+                } else {
+                    v0 = i
+                    while i < s.len and not is_space(s[i]) and s[i] != '>' { i += 1 }
+                    v1 = i
+                }
+            }
+            if n != 0 and a <= b and v0 <= v1 and v1 <= s.len and attr_n < ATTRS {
+                if let k = attr_kind(s[a..b]) {
+                    let at = txt_n
+                    store_text(s[v0..v1], latin1, false)
+                    let len = clamp(txt_n - at, 0..=TXT)
+                    attrs[attr_n] = AttrVal(name: k, at: at, len: len)
+                    attr_n += 1
+                    nodes[n].len = clamp(nodes[n].len + 1)
+                    if k == Attr.Id and at + len <= TXT { nodes[n].id = hash_text(txt[at..at + len]) }
+                }
+            }
+        }
+        i = clamp(i + 1)
+        if n == 0 { return }
+        nodes[n].name = h
+        if t == T_BODY and body_id == 0 { body_id = n }
+        if twin != 0 { if nodes[twin].len == 0 {        // the attributes of <html> and <body> join the existing node
+            nodes[twin].at = nodes[n].at
+            nodes[twin].len = nodes[n].len
+            nodes[twin].id = nodes[n].id
+        } }
+        // raw contents
+        if t == T_SCRIPT or t == T_STYLE or t == T_TITLE or t == T_TEXTAREA or t == T_SVG or t == 97 or 77 <= t <= 81 {
+            if selfclose and t == T_SVG { continue }
+            if i > s.len { return }
+            let end = find_end(s, i, TAGS[min(t, 97)])
+            if t == T_SCRIPT { scripts_blocked = clamp(scripts_blocked + 1) }
+            if t == T_STYLE and i <= end and end <= s.len { css_add(n, s[i..end]) }
+            if (t == T_TITLE or t == T_TEXTAREA) and i <= end and end <= s.len {
+                let at = txt_n
+                store_text(s[i..end], latin1, false)
+                if t == T_TITLE and title_len == 0 {
+                    title_at = at
+                    title_len = clamp(txt_n - at)
+                }
+                if t == T_TEXTAREA {
+                    let x = new_node(T_TEXT, n)
+                    nodes[x].at = at
+                    nodes[x].len = clamp(txt_n - at)
+                }
+            }
+            i = end
+            while i < s.len and s[i] != '>' { i += 1 }
+            i = clamp(i + 1)
+            continue
+        }
+        if not void_tag(t) and not deep and opened_n < 200 and nodes[n].parent != 0 {
+            opened[opened_n] = n
+            opened_n += 1
+        }
+    }
+}
+fn tag_starts(c: u8) -> bool { return 'a' <= c <= 'z' or 'A' <= c <= 'Z' or c == '/' or c == '!' or c == '?' }
+fn close_other(h: u32) {
+    for k in reversed 1..opened_n {
+        let n = opened[k]
+        if nodes[n].tag == T_OTHER and nodes[n].name == h {
+            opened_n = k
+            return
+        }
+        if nodes[n].tag == T_TD { return }
+    }
+}
+// Next node in document order, without leaving root.
+fn after(n: NodeId, root: NodeId, skip: bool) -> NodeId {
+    if not skip and nodes[n].first != 0 { return nodes[n].first }
+    var k = n
+    for _ in 0..NODES {
+        if k == root or k == 0 { return 0 }
+        if nodes[k].next != 0 { return nodes[k].next }
+        k = nodes[k].parent
+    }
+    return 0
+}
